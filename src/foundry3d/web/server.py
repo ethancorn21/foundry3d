@@ -1,0 +1,283 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import mimetypes
+import queue
+import re
+import sys
+import threading
+import time
+import urllib.parse
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from .. import materials
+from ..config import Config
+from ..errors import FoundryError
+from ..graphs import ASPECTS
+from ..pipeline import MANIFEST, OPTION_NAMES, AssetResult, Foundry, stage_table
+from ..setup_models import doctor
+
+STATIC = Path(__file__).parent / 'static'
+UPLOAD_LIMIT = 40 * 2 ** 20
+UPLOAD_TYPES = {'.png', '.jpg', '.jpeg', '.webp'}
+LOG_LINES = 200
+WEB_OPTIONS = tuple(name for name in OPTION_NAMES if name not in ('prompt', 'image', 'out_dir'))
+SAFE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+mimetypes.add_type('model/gltf-binary', '.glb')
+mimetypes.add_type('text/javascript', '.js')
+
+
+def asset_summary(asset: AssetResult) -> dict:
+    link = lambda path: f'/files/{asset.name}/{Path(path).relative_to(asset.out_dir).as_posix()}' if path else None
+    qa = asset.qa_report
+    return {
+        'name': asset.name, 'created': asset.created, 'passed': asset.passed, 'prompt': asset.prompt,
+        'triangles': qa.get('triangles'), 'solids': qa.get('solids'), 'nonManifoldEdges': qa.get('nonManifoldEdges'), 'insideOutSolids': qa.get('insideOutSolids'),
+        'size': qa.get('size'), 'bounds': qa.get('bounds'), 'zMin': qa.get('zMin'), 'material': qa.get('material'), 'plinth': qa.get('plinth'), 'textureSize': qa.get('textureSize'),
+        'problems': qa.get('problems', []), 'warnings': qa.get('warnings', []), 'vram': (qa.get('inspection') or {}).get('vramEstimateMB'), 'fileBytes': (qa.get('inspection') or {}).get('fileBytes'),
+        'glb': link(asset.glb_path), 'sheet': link(asset.preview_sheet), 'reference': link(asset.reference_image),
+        'views': {view: link(path) for view, path in asset.views.items()}, 'textures': {kind: link(path) for kind, path in asset.textures.items()},
+        'timings': asset.timings, 'settings': asset.settings,
+    }
+
+
+class Studio:
+    def __init__(self, config: Config, foundry_factory=None):
+        self.config = config
+        self.library = Path(config.output_dir)
+        self.foundry_factory = foundry_factory or (lambda on_log: Foundry(config, on_log=on_log))
+        self.jobs = {}
+        self.order = []
+        self.lock = threading.Lock()
+        self.pending = queue.Queue()
+        self.worker = threading.Thread(target=self.work, daemon=True)
+        self.worker.start()
+
+    def assets(self) -> list[dict]:
+        found = []
+        for manifest in self.library.glob(f'*/{MANIFEST}'):
+            try:
+                found.append(AssetResult.from_manifest(manifest.parent))
+            except (ValueError, KeyError, OSError):
+                continue
+        return [asset_summary(asset) for asset in sorted(found, key=lambda asset: asset.created, reverse=True)]
+
+    def asset(self, name: str) -> dict | None:
+        if not SAFE_NAME.match(name) or not (self.library / name / MANIFEST).is_file():
+            return None
+        return asset_summary(AssetResult.from_manifest(self.library / name))
+
+    def save_upload(self, upload: dict) -> Path:
+        suffix = Path(str(upload.get('name', 'picture.png'))).suffix.lower()
+        if suffix not in UPLOAD_TYPES:
+            raise ValueError('pictures must be PNG, JPEG or WebP')
+        try:
+            data = base64.b64decode(str(upload.get('data', '')).split(',')[-1], validate=True)
+        except ValueError:
+            raise ValueError('the picture did not arrive intact') from None
+        if not data or len(data) > UPLOAD_LIMIT:
+            raise ValueError('the picture is empty or larger than 40 MB')
+        stem = re.sub(r'[^A-Za-z0-9_-]+', '-', Path(str(upload.get('name', 'picture'))).stem).strip('-')[:40] or 'picture'
+        folder = Path(self.config.cache_dir) / 'uploads' / hashlib.sha1(data).hexdigest()[:12]
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f'{stem}{suffix}'
+        target.write_bytes(data)
+        return target
+
+    def submit(self, body: dict) -> dict:
+        prompt = str(body.get('prompt') or '').strip()
+        upload = body.get('image')
+        if bool(prompt) == bool(upload):
+            raise ValueError('give a prompt or a picture, not both and not neither')
+        options = {key: value for key, value in (body.get('options') or {}).items() if key in WEB_OPTIONS and value not in (None, '')}
+        if options.get('material'):
+            options['material'] = materials.resolve_material(str(options['material'])).name
+        request = {'prompt': prompt or None, 'image': str(self.save_upload(upload)) if upload else None, **options}
+        job = {
+            'id': uuid.uuid4().hex[:12], 'status': 'queued', 'created': time.time(), 'label': prompt or Path(request['image']).name,
+            'stages': [{**stage, 'status': 'pending', 'seconds': None, 'progress': None} for stage in stage_table()], 'log': [], 'error': None, 'asset': None, 'request': request,
+        }
+        with self.lock:
+            self.jobs[job['id']] = job
+            self.order.append(job['id'])
+        self.pending.put(job['id'])
+        return self.public(job)
+
+    def public(self, job: dict) -> dict:
+        with self.lock:
+            return {key: (list(value) if key == 'log' else [dict(stage) for stage in value] if key == 'stages' else value) for key, value in job.items() if key != 'request'} | {'queue_position': self.position(job)}
+
+    def position(self, job: dict) -> int:
+        waiting = [ident for ident in self.order if self.jobs[ident]['status'] == 'queued']
+        return waiting.index(job['id']) + 1 if job['id'] in waiting else 0
+
+    def job(self, ident: str) -> dict | None:
+        job = self.jobs.get(ident)
+        return self.public(job) if job else None
+
+    def recent_jobs(self) -> list[dict]:
+        return [self.public(self.jobs[ident]) for ident in self.order[-20:]][::-1]
+
+    def work(self):
+        while True:
+            job = self.jobs[self.pending.get()]
+            self.run(job)
+
+    def run(self, job: dict):
+        def on_event(event):
+            with self.lock:
+                stage = job['stages'][event['index']]
+                stage['status'], stage['progress'] = event['status'], event.get('progress')
+                if event.get('seconds') is not None:
+                    stage['seconds'] = event['seconds']
+
+        def on_log(text):
+            with self.lock:
+                job['log'] = (job['log'] + [text])[-LOG_LINES:]
+
+        with self.lock:
+            job['status'], job['started'] = 'running', time.time()
+        foundry = None
+        try:
+            foundry = self.foundry_factory(on_log)
+            result = foundry.generate(on_event=on_event, out_dir=str(self.library), **job['request'])
+            summary = asset_summary(result)
+            with self.lock:
+                job['status'], job['asset'] = 'done', summary
+        except Exception as problem:
+            print(f'foundry3d: job {job["id"]} failed: {problem}', file=sys.stderr, flush=True)
+            with self.lock:
+                job['status'], job['error'] = 'failed', str(problem) if isinstance(problem, (FoundryError, ValueError, TypeError)) else f'{type(problem).__name__}: {problem}'
+                for stage in job['stages']:
+                    if stage['status'] == 'running':
+                        stage['status'] = 'failed'
+        finally:
+            if foundry:
+                foundry.close()
+            with self.lock:
+                job['finished'] = time.time()
+
+    def presets(self) -> dict:
+        return {
+            'materials': materials.list_materials(), 'plinths': [{'name': name, 'summary': summary} for name, summary in materials.PLINTHS.items()],
+            'textureSizes': list(materials.TEXTURE_SIZES), 'aspects': list(ASPECTS), 'stages': stage_table(),
+            'defaults': {'tris': 15000, 'material': 'native', 'plinth': 'none', 'texture_res': 2048, 'seed': 42, 'size': 1.0},
+            'library': str(self.library),
+        }
+
+
+def make_handler(studio: Studio):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = 'foundry3d'
+
+        def log_message(self, pattern, *args):
+            return
+
+        def send_json(self, payload, status=200):
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def send_file(self, path: Path, root: Path, cache: str = 'no-cache'):
+            try:
+                resolved = path.resolve()
+                resolved.relative_to(root.resolve())
+            except (ValueError, OSError):
+                return self.send_json({'error': 'not found'}, 404)
+            if not resolved.is_file():
+                return self.send_json({'error': 'not found'}, 404)
+            size = resolved.stat().st_size
+            self.send_response(200)
+            self.send_header('Content-Type', mimetypes.guess_type(resolved.name)[0] or 'application/octet-stream')
+            self.send_header('Content-Length', str(size))
+            self.send_header('Cache-Control', cache)
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            if self.path.endswith('download=1'):
+                self.send_header('Content-Disposition', f'attachment; filename="{resolved.name}"')
+            self.end_headers()
+            if self.command != 'HEAD':
+                with open(resolved, 'rb') as handle:
+                    while True:
+                        chunk = handle.read(1 << 16)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+
+        def do_HEAD(self):
+            self.do_GET()
+
+        def do_GET(self):
+            route = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
+            if route == '/':
+                return self.send_file(STATIC / 'index.html', STATIC)
+            if route.startswith('/static/'):
+                return self.send_file(STATIC / route[len('/static/'):], STATIC, 'max-age=3600' if '/vendor/' in route else 'no-cache')
+            if route.startswith('/files/'):
+                parts = route[len('/files/'):].split('/', 1)
+                if len(parts) != 2 or not SAFE_NAME.match(parts[0]):
+                    return self.send_json({'error': 'not found'}, 404)
+                return self.send_file(studio.library / parts[0] / parts[1], studio.library / parts[0])
+            if route == '/api/presets':
+                return self.send_json(studio.presets())
+            if route == '/api/assets':
+                return self.send_json({'assets': studio.assets()})
+            if route.startswith('/api/assets/'):
+                found = studio.asset(route[len('/api/assets/'):])
+                return self.send_json(found, 200) if found else self.send_json({'error': 'no such asset'}, 404)
+            if route == '/api/jobs':
+                return self.send_json({'jobs': studio.recent_jobs()})
+            if route.startswith('/api/jobs/'):
+                found = studio.job(route[len('/api/jobs/'):])
+                return self.send_json(found, 200) if found else self.send_json({'error': 'no such job'}, 404)
+            if route == '/api/environment':
+                return self.send_json(doctor(studio.config))
+            return self.send_json({'error': 'not found'}, 404)
+
+        def do_POST(self):
+            route = urllib.parse.urlparse(self.path).path
+            origin = self.headers.get('Origin')
+            if origin and urllib.parse.urlparse(origin).netloc != self.headers.get('Host'):
+                return self.send_json({'error': 'cross-site requests are refused'}, 403)
+            if route != '/api/jobs':
+                return self.send_json({'error': 'not found'}, 404)
+            try:
+                length = int(self.headers.get('Content-Length') or 0)
+                if not 0 < length <= UPLOAD_LIMIT * 2:
+                    raise ValueError('the request is empty or too large')
+                body = json.loads(self.rfile.read(length))
+                if not isinstance(body, dict):
+                    raise ValueError('the request must be a JSON object')
+                return self.send_json(studio.submit(body), 202)
+            except (ValueError, TypeError) as problem:
+                return self.send_json({'error': str(problem)}, 400)
+
+    return Handler
+
+
+def make_server(config: Config, host: str = '127.0.0.1', port: int = 7860, foundry_factory=None) -> tuple[ThreadingHTTPServer, Studio]:
+    studio = Studio(config, foundry_factory)
+    server = ThreadingHTTPServer((host, port), make_handler(studio))
+    server.daemon_threads = True
+    return server, studio
+
+
+def serve(config: Config, host: str = '127.0.0.1', port: int = 7860) -> int:
+    Path(config.output_dir).mkdir(parents=True, exist_ok=True)
+    server, studio = make_server(config, host, port)
+    print(f'foundry3d studio  http://{host}:{server.server_address[1]}', file=sys.stderr, flush=True)
+    print(f'asset library     {studio.library}', file=sys.stderr, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0

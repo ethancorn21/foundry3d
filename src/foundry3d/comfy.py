@@ -1,0 +1,286 @@
+from __future__ import annotations
+
+import base64
+import contextlib
+import json
+import os
+import socket
+import struct
+import subprocess
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+
+from .config import Config
+from .errors import ComfyError, ConfigError
+
+START_TIMEOUT = 300
+RUN_TIMEOUT = 3600
+POLL = 1.0
+
+
+class ProgressSocket(threading.Thread):
+    def __init__(self, url: str, client_id: str, on_message):
+        super().__init__(daemon=True)
+        parsed = urllib.parse.urlparse(url)
+        self.host, self.port = parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80)
+        self.secure = parsed.scheme == 'https'
+        self.path = f'{parsed.path.rstrip("/")}/ws?clientId={client_id}'
+        self.on_message = on_message
+        self.sock = None
+        self.closed = threading.Event()
+
+    def connect(self) -> bool:
+        try:
+            sock = socket.create_connection((self.host, self.port), timeout=10)
+            if self.secure:
+                import ssl
+                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=self.host)
+            key = base64.b64encode(os.urandom(16)).decode()
+            sock.sendall(f'GET {self.path} HTTP/1.1\r\nHost: {self.host}:{self.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n'.encode())
+            head = b''
+            while b'\r\n\r\n' not in head:
+                chunk = sock.recv(1)
+                if not chunk:
+                    return False
+                head += chunk
+            if b' 101 ' not in head.split(b'\r\n', 1)[0]:
+                return False
+            sock.settimeout(None)
+            self.sock = sock
+            return True
+        except OSError:
+            return False
+
+    def _read(self, count: int) -> bytes:
+        data = b''
+        while len(data) < count:
+            chunk = self.sock.recv(count - len(data))
+            if not chunk:
+                raise OSError('socket closed')
+            data += chunk
+        return data
+
+    def _send(self, opcode: int, payload: bytes = b''):
+        mask = os.urandom(4)
+        head = bytes([0x80 | opcode, 0x80 | len(payload)]) if len(payload) < 126 else bytes([0x80 | opcode, 0x80 | 126]) + struct.pack('>H', len(payload))
+        self.sock.sendall(head + mask + bytes(b ^ mask[k % 4] for k, b in enumerate(payload)))
+
+    def run(self):
+        try:
+            while not self.closed.is_set():
+                first, second = self._read(2)
+                opcode, size = first & 0x0F, second & 0x7F
+                if size == 126:
+                    size = struct.unpack('>H', self._read(2))[0]
+                elif size == 127:
+                    size = struct.unpack('>Q', self._read(8))[0]
+                payload = self._read(size)
+                if opcode == 0x9:
+                    self._send(0xA, payload[:125])
+                elif opcode == 0x8:
+                    return
+                elif opcode == 0x1:
+                    with contextlib.suppress(ValueError):
+                        self.on_message(json.loads(payload.decode('utf-8', 'replace')))
+        except (OSError, struct.error):
+            return
+
+    def close(self):
+        self.closed.set()
+        if self.sock:
+            with contextlib.suppress(OSError):
+                self.sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(OSError):
+                self.sock.close()
+
+
+class ComfyClient:
+    def __init__(self, url: str, alive=None, output_dir: Path | None = None):
+        self.url = url.rstrip('/')
+        self.alive = alive or (lambda: None)
+        self.output_dir = output_dir
+
+    def request(self, path: str, body=None, headers=None, timeout=60, raw=False):
+        data = body if isinstance(body, (bytes, type(None))) else json.dumps(body).encode()
+        request = urllib.request.Request(self.url + path, data=data, headers=headers or ({'Content-Type': 'application/json'} if body is not None else {}))
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = response.read()
+        return payload if raw else json.loads(payload or b'{}')
+
+    def system_stats(self) -> dict:
+        return self.request('/system_stats', timeout=15)
+
+    def object_info(self) -> dict:
+        return self.request('/object_info', timeout=120)
+
+    def upload_image(self, path: Path, name: str | None = None) -> str:
+        boundary = uuid.uuid4().hex
+        name = name or Path(path).name
+        parts = [
+            f'--{boundary}\r\nContent-Disposition: form-data; name="overwrite"\r\n\r\ntrue\r\n'.encode(),
+            f'--{boundary}\r\nContent-Disposition: form-data; name="image"; filename="{name}"\r\nContent-Type: image/png\r\n\r\n'.encode(),
+            Path(path).read_bytes(),
+            f'\r\n--{boundary}--\r\n'.encode(),
+        ]
+        reply = self.request('/upload/image', b''.join(parts), {'Content-Type': f'multipart/form-data; boundary={boundary}'}, timeout=120)
+        folder = reply.get('subfolder') or ''
+        return f"{folder}/{reply['name']}" if folder else reply['name']
+
+    def view(self, item: dict) -> bytes:
+        query = urllib.parse.urlencode({'filename': item['filename'], 'subfolder': item.get('subfolder', ''), 'type': item.get('type', 'output')})
+        try:
+            return self.request(f'/view?{query}', timeout=600, raw=True)
+        except urllib.error.HTTPError:
+            if not self.output_dir:
+                raise
+            return (self.output_dir / item.get('subfolder', '') / item['filename']).read_bytes()
+
+    def run(self, graph: dict, on_node=None, timeout: float = RUN_TIMEOUT) -> dict:
+        client_id = uuid.uuid4().hex
+        state = {'prompt': None, 'error': None}
+
+        def heard(message):
+            data = message.get('data') or {}
+            if state['prompt'] and data.get('prompt_id') not in (None, state['prompt']):
+                return
+            if message.get('type') == 'executing' and data.get('node') and on_node:
+                on_node(str(data['node']), None)
+            elif message.get('type') == 'progress' and on_node and data.get('max'):
+                on_node(str(data.get('node')), data['value'] / data['max'])
+            elif message.get('type') == 'execution_error':
+                state['error'] = f"{data.get('node_type')}: {data.get('exception_message', '').strip()}"
+
+        listener = ProgressSocket(self.url, client_id, heard) if on_node else None
+        if listener and listener.connect():
+            listener.start()
+        else:
+            listener = None
+        try:
+            try:
+                state['prompt'] = self.request('/prompt', {'prompt': graph, 'client_id': client_id})['prompt_id']
+            except urllib.error.HTTPError as refusal:
+                raise ComfyError(f'ComfyUI refused the graph: {refusal.read().decode("utf-8", "replace")[:3000]}') from refusal
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                time.sleep(POLL)
+                failure = self.alive()
+                if failure:
+                    raise ComfyError(failure)
+                entry = self.request(f"/history/{state['prompt']}").get(state['prompt'])
+                if entry:
+                    status = entry.get('status') or {}
+                    if status.get('status_str') == 'error':
+                        raise ComfyError(state['error'] or _history_error(status))
+                    return entry
+            raise ComfyError(f'ComfyUI did not finish within {timeout:.0f}s')
+        finally:
+            if listener:
+                listener.close()
+
+
+def _history_error(status: dict) -> str:
+    for kind, data in status.get('messages') or []:
+        if kind == 'execution_error':
+            return f"{data.get('node_type')}: {str(data.get('exception_message', '')).strip()}"
+    return f'ComfyUI reported an error: {json.dumps(status)[:2000]}'
+
+
+def saved_files(entry: dict, suffixes: tuple[str, ...]) -> list[dict]:
+    found = []
+    for output in (entry.get('outputs') or {}).values():
+        for group in output.values():
+            if isinstance(group, list):
+                found += [item for item in group if isinstance(item, dict) and str(item.get('filename', '')).lower().endswith(suffixes)]
+    return found
+
+
+class ManagedComfy:
+    def __init__(self, config: Config, work: Path, log=None):
+        if not config.comfyui_dir or not (config.comfyui_dir / 'main.py').is_file():
+            raise ConfigError('ComfyUI was not found. Set FOUNDRY3D_COMFYUI_DIR to a ComfyUI checkout, or pass --comfy-url for a running server. `foundry3d doctor` shows what was detected.')
+        self.config, self.work, self.log = config, Path(work).absolute(), log or (lambda text: None)
+        self.proc = None
+        self.url = f'http://127.0.0.1:{config.comfy_port}'
+
+    def failure(self) -> str | None:
+        if self.proc and self.proc.poll() is not None:
+            return f'ComfyUI exited with code {self.proc.returncode}; see {self.work / "comfy.log"}\n{self.tail()}'
+        return None
+
+    def tail(self, lines: int = 25) -> str:
+        with contextlib.suppress(OSError):
+            return '\n'.join((self.work / 'comfy.log').read_text(errors='replace').splitlines()[-lines:])
+        return ''
+
+    def start(self) -> ComfyClient:
+        for sub in ('output', 'temp', 'user', 'input'):
+            (self.work / sub).mkdir(parents=True, exist_ok=True)
+        client = ComfyClient(self.url, self.failure, self.work / 'output')
+        if self.proc:
+            return client
+        command = [str(self.config.comfyui_python), str(self.config.comfyui_dir / 'main.py'), '--listen', '127.0.0.1', '--port', str(self.config.comfy_port)]
+        for flag, sub in (('--output-directory', 'output'), ('--temp-directory', 'temp'), ('--user-directory', 'user'), ('--input-directory', 'input')):
+            command += [flag, str(self.work / sub)]
+        self.log(f'starting ComfyUI on port {self.config.comfy_port}')
+        with open(self.work / 'comfy.log', 'w') as log:
+            self.proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=str(self.config.comfyui_dir))
+        for _ in range(START_TIMEOUT):
+            time.sleep(1)
+            failure = self.failure()
+            if failure:
+                self.proc = None
+                raise ComfyError(failure)
+            try:
+                client.system_stats()
+                return client
+            except (OSError, ValueError):
+                continue
+        self.stop()
+        raise ComfyError(f'ComfyUI did not answer within {START_TIMEOUT}s; see {self.work / "comfy.log"}')
+
+    def stop(self):
+        if self.proc:
+            self.proc.terminate()
+            try:
+                self.proc.wait(30)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+            self.proc = None
+
+
+class ComfySession:
+    def __init__(self, config: Config, log=None):
+        self.config, self.log = config, log or (lambda text: None)
+        self.managed = None
+        self.client = None
+
+    def get(self) -> ComfyClient:
+        if self.client:
+            return self.client
+        if self.config.comfy_url:
+            client = ComfyClient(self.config.comfy_url)
+            try:
+                client.system_stats()
+            except (OSError, ValueError) as problem:
+                raise ComfyError(f'no ComfyUI server answered at {self.config.comfy_url}: {problem}') from problem
+            self.client = client
+        else:
+            self.managed = ManagedComfy(self.config, self.config.cache_dir / 'comfy', self.log)
+            self.client = self.managed.start()
+        return self.client
+
+    def close(self):
+        if self.managed:
+            self.managed.stop()
+        self.managed = self.client = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()

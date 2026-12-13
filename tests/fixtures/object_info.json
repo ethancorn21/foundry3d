@@ -1,0 +1,638 @@
+{
+ "ApplyTextureToMesh": {
+  "input": {
+   "optional": {
+    "metallic": "IMAGE",
+    "normal_map": "IMAGE",
+    "occlusion": "IMAGE",
+    "roughness": "IMAGE"
+   },
+   "required": {
+    "base_color": "IMAGE",
+    "mesh": "MESH"
+   }
+  },
+  "output": [
+   "MESH"
+  ]
+ },
+ "BakeNormalMapFromMesh": {
+  "input": {
+   "optional": {},
+   "required": {
+    "cage_distance": "FLOAT",
+    "high_poly": "MESH",
+    "ignore_backfaces": "BOOLEAN",
+    "low_poly": "MESH",
+    "resolution": "INT"
+   }
+  },
+  "output": [
+   "IMAGE"
+  ]
+ },
+ "BakeTextureFromVoxel": {
+  "input": {
+   "optional": {
+    "reference_mesh": "MESH"
+   },
+   "required": {
+    "mesh": "MESH",
+    "texture_size": "INT",
+    "voxel_colors": "VOXEL"
+   }
+  },
+  "output": [
+   "IMAGE",
+   "IMAGE",
+   "IMAGE"
+  ]
+ },
+ "BasicScheduler": {
+  "input": {
+   "optional": {},
+   "required": {
+    "denoise": "FLOAT",
+    "model": "MODEL",
+    "scheduler": "COMBO",
+    "steps": "INT"
+   }
+  },
+  "output": [
+   "SIGMAS"
+  ]
+ },
+ "CFGGuider": {
+  "input": {
+   "optional": {},
+   "required": {
+    "cfg": "FLOAT",
+    "model": "MODEL",
+    "negative": "CONDITIONING",
+    "positive": "CONDITIONING"
+   }
+  },
+  "output": [
+   "GUIDER"
+  ]
+ },
+ "CFGOverride": {
+  "input": {
+   "optional": {},
+   "required": {
+    "cfg": "FLOAT",
+    "end_percent": "FLOAT",
+    "model": "MODEL",
+    "start_percent": "FLOAT"
+   }
+  },
+  "output": [
+   "MODEL"
+  ]
+ },
+ "CLIPLoader": {
+  "input": {
+   "optional": {
+    "device": [
+     "<options>"
+    ]
+   },
+   "required": {
+    "clip_name": [
+     "<options>"
+    ],
+    "type": [
+     "<options>"
+    ]
+   }
+  },
+  "output": [
+   "CLIP"
+  ]
+ },
+ "CLIPVisionLoader": {
+  "input": {
+   "optional": {},
+   "required": {
+    "clip_name": [
+     "<options>"
+    ]
+   }
+  },
+  "output": [
+   "CLIP_VISION"
+  ]
+ },
+ "DecimateMesh": {
+  "input": {
+   "optional": {},
+   "required": {
+    "mesh": "MESH",
+    "placement_mode": "COMFY_DYNAMICCOMBO_V3",
+    "target_face_count": "INT"
+   }
+  },
+  "output": [
+   "MESH"
+  ]
+ },
+ "EmptyLatentImage": {
+  "input": {
+   "optional": {},
+   "required": {
+    "batch_size": "INT",
+    "height": "INT",
+    "width": "INT"
+   }
+  },
+  "output": [
+   "LATENT"
+  ]
+ },
+ "EmptyTrellis2LatentStructure": {
+  "input": {
+   "optional": {},
+   "required": {
+    "batch_size": "INT"
+   }
+  },
+  "output": [
+   "LATENT"
+  ]
+ },
+ "ImageCropToMask": {
+  "input": {
+   "optional": {},
+   "required": {
+    "background": "COLOR",
+    "grow_mask": "INT",
+    "height": "INT",
+    "images": "IMAGE",
+    "masks": "MASK",
+    "pad_factor": "FLOAT",
+    "width": "INT"
+   }
+  },
+  "output": [
+   "IMAGE"
+  ]
+ },
+ "KSampler": {
+  "input": {
+   "optional": {},
+   "required": {
+    "cfg": "FLOAT",
+    "denoise": "FLOAT",
+    "latent_image": "LATENT",
+    "model": "MODEL",
+    "negative": "CONDITIONING",
+    "positive": "CONDITIONING",
+    "sampler_name": [
+     "<options>"
+    ],
+    "scheduler": [
+     "<options>"
+    ],
+    "seed": "INT",
+    "steps": "INT"
+   }
+  },
+  "output": [
+   "LATENT"
+  ]
+ },
+ "KSamplerSelect": {
+  "input": {
+   "optional": {},
+   "required": {
+    "sampler_name": "COMBO"
+   }
+  },
+  "output": [
+   "SAMPLER"
+  ]
+ },
+ "LoadBackgroundRemovalModel": {
+  "input": {
+   "optional": {},
+   "required": {
+    "bg_removal_name": "COMBO"
+   }
+  },
+  "output": [
+   "BACKGROUND_REMOVAL"
+  ]
+ },
+ "LoadImage": {
+  "input": {
+   "optional": {},
+   "required": {
+    "image": [
+     "<options>"
+    ]
+   }
+  },
+  "output": [
+   "IMAGE",
+   "MASK"
+  ]
+ },
+ "LoadMoGeModel": {
+  "input": {
+   "optional": {},
+   "required": {
+    "model_name": "COMBO"
+   }
+  },
+  "output": [
+   "MOGE_MODEL"
+  ]
+ },
+ "ManualSigmas": {
+  "input": {
+   "optional": {},
+   "required": {
+    "sigmas": "STRING"
+   }
+  },
+  "output": [
+   "SIGMAS"
+  ]
+ },
+ "MaskToImage": {
+  "input": {
+   "optional": {},
+   "required": {
+    "mask": "MASK"
+   }
+  },
+  "output": [
+   "IMAGE"
+  ]
+ },
+ "MeshSmoothNormals": {
+  "input": {
+   "optional": {},
+   "required": {
+    "crease_angle": "FLOAT",
+    "mesh": "MESH"
+   }
+  },
+  "output": [
+   "MESH"
+  ]
+ },
+ "MoGeGeometryToFOV": {
+  "input": {
+   "optional": {},
+   "required": {
+    "axis": "COMBO",
+    "moge_geometry": "MOGE_GEOMETRY",
+    "unit": "COMBO"
+   }
+  },
+  "output": [
+   "FLOAT",
+   "FLOAT"
+  ]
+ },
+ "MoGeInference": {
+  "input": {
+   "optional": {},
+   "required": {
+    "apply_mask": "BOOLEAN",
+    "batch_size": "INT",
+    "force_projection": "BOOLEAN",
+    "fov_x_degrees": "FLOAT",
+    "image": "IMAGE",
+    "moge_model": "MOGE_MODEL",
+    "refine_steps": "INT",
+    "resolution_level": "INT"
+   }
+  },
+  "output": [
+   "MOGE_GEOMETRY"
+  ]
+ },
+ "ModelSamplingAuraFlow": {
+  "input": {
+   "optional": {
+    "sampling": [
+     "<options>"
+    ]
+   },
+   "required": {
+    "model": "MODEL",
+    "shift": "FLOAT"
+   }
+  },
+  "output": [
+   "MODEL"
+  ]
+ },
+ "ModelSamplingSD3": {
+  "input": {
+   "optional": {},
+   "required": {
+    "model": "MODEL",
+    "shift": "FLOAT"
+   }
+  },
+  "output": [
+   "MODEL"
+  ]
+ },
+ "Pixal3DConditioning": {
+  "input": {
+   "optional": {},
+   "required": {
+    "camera_angle_x": "FLOAT",
+    "clip_vision_model": "CLIP_VISION",
+    "image": "IMAGE"
+   }
+  },
+  "output": [
+   "CONDITIONING",
+   "CONDITIONING"
+  ]
+ },
+ "QwenImage21Cache": {
+  "input": {
+   "optional": {},
+   "required": {
+    "device": "COMBO",
+    "dtype": "COMBO",
+    "model": "MODEL"
+   }
+  },
+  "output": [
+   "MODEL"
+  ]
+ },
+ "RandomNoise": {
+  "input": {
+   "optional": {},
+   "required": {
+    "noise_seed": "INT"
+   }
+  },
+  "output": [
+   "NOISE"
+  ]
+ },
+ "RemeshMesh": {
+  "input": {
+   "optional": {},
+   "required": {
+    "band": "FLOAT",
+    "drop_small_components": "FLOAT",
+    "fix_poles": "BOOLEAN",
+    "mesh": "MESH",
+    "precluster_max_verts": "INT",
+    "project_back": "FLOAT",
+    "resolution": "INT",
+    "sign_mode": "COMFY_DYNAMICCOMBO_V3",
+    "smooth_iters": "INT"
+   }
+  },
+  "output": [
+   "MESH"
+  ]
+ },
+ "RemoveBackground": {
+  "input": {
+   "optional": {},
+   "required": {
+    "bg_removal_model": "BACKGROUND_REMOVAL",
+    "image": "IMAGE"
+   }
+  },
+  "output": [
+   "MASK"
+  ]
+ },
+ "RescaleCFG": {
+  "input": {
+   "optional": {},
+   "required": {
+    "model": "MODEL",
+    "multiplier": "FLOAT"
+   }
+  },
+  "output": [
+   "MODEL"
+  ]
+ },
+ "SamplerCustomAdvanced": {
+  "input": {
+   "optional": {},
+   "required": {
+    "guider": "GUIDER",
+    "latent_image": "LATENT",
+    "noise": "NOISE",
+    "sampler": "SAMPLER",
+    "sigmas": "SIGMAS"
+   }
+  },
+  "output": [
+   "LATENT",
+   "LATENT"
+  ]
+ },
+ "SaveGLB": {
+  "input": {
+   "optional": {},
+   "required": {
+    "filename_prefix": "STRING",
+    "mesh": "MESH,FILE_3D_GLB,FILE_3D_GLTF,FILE_3D_OBJ,FILE_3D_FBX,FILE_3D_STL,FILE_3D_USDZ,FILE_3D_PLY,FILE_3D_SPLAT,FILE_3D_SPZ,FILE_3D_KSPLAT,FILE_3D_SPLAT_ANY,FILE_3D_POINT_CLOUD_ANY,FILE_3D"
+   }
+  },
+  "output": []
+ },
+ "SaveImage": {
+  "input": {
+   "optional": {},
+   "required": {
+    "filename_prefix": "STRING",
+    "images": "IMAGE"
+   }
+  },
+  "output": [
+   "IMAGE"
+  ]
+ },
+ "SaveImageAdvanced": {
+  "input": {
+   "optional": {},
+   "required": {
+    "filename_prefix": "STRING",
+    "format": "COMFY_DYNAMICCOMBO_V3",
+    "images": "IMAGE"
+   }
+  },
+  "output": [
+   "IMAGE"
+  ]
+ },
+ "TextEncodeQwenImage21": {
+  "input": {
+   "optional": {
+    "vae": "VAE"
+   },
+   "required": {
+    "clip": "CLIP",
+    "images": "COMFY_AUTOGROW_V3",
+    "negative_prompt": "STRING",
+    "prompt": "STRING",
+    "resolution": "INT"
+   }
+  },
+  "output": [
+   "CONDITIONING",
+   "CONDITIONING",
+   "LATENT"
+  ]
+ },
+ "Trellis2ShapeStage": {
+  "input": {
+   "optional": {},
+   "required": {
+    "negative": "CONDITIONING",
+    "positive": "CONDITIONING",
+    "voxel": "VOXEL"
+   }
+  },
+  "output": [
+   "CONDITIONING",
+   "CONDITIONING",
+   "LATENT"
+  ]
+ },
+ "Trellis2TextureStage": {
+  "input": {
+   "optional": {},
+   "required": {
+    "negative": "CONDITIONING",
+    "positive": "CONDITIONING",
+    "shape_latent": "LATENT"
+   }
+  },
+  "output": [
+   "CONDITIONING",
+   "CONDITIONING",
+   "LATENT"
+  ]
+ },
+ "Trellis2UpsampleStage": {
+  "input": {
+   "optional": {},
+   "required": {
+    "negative": "CONDITIONING",
+    "positive": "CONDITIONING",
+    "shape_latent": "LATENT",
+    "target_resolution": "INT",
+    "vae": "VAE"
+   }
+  },
+  "output": [
+   "CONDITIONING",
+   "CONDITIONING",
+   "LATENT"
+  ]
+ },
+ "UNETLoader": {
+  "input": {
+   "optional": {},
+   "required": {
+    "unet_name": [
+     "<options>"
+    ],
+    "weight_dtype": [
+     "<options>"
+    ]
+   }
+  },
+  "output": [
+   "MODEL"
+  ]
+ },
+ "UnwrapMesh": {
+  "input": {
+   "optional": {},
+   "required": {
+    "mesh": "MESH",
+    "padding": "INT",
+    "resolution": "INT",
+    "segmenter": "COMBO",
+    "weld_distance": "FLOAT"
+   }
+  },
+  "output": [
+   "MESH"
+  ]
+ },
+ "VAEDecode": {
+  "input": {
+   "optional": {},
+   "required": {
+    "samples": "LATENT",
+    "vae": "VAE"
+   }
+  },
+  "output": [
+   "IMAGE"
+  ]
+ },
+ "VAELoader": {
+  "input": {
+   "optional": {},
+   "required": {
+    "vae_name": [
+     "<options>"
+    ]
+   }
+  },
+  "output": [
+   "VAE"
+  ]
+ },
+ "VaeDecodeShapeTrellis": {
+  "input": {
+   "optional": {},
+   "required": {
+    "samples": "LATENT",
+    "vae": "VAE"
+   }
+  },
+  "output": [
+   "MESH",
+   "SHAPE_SUBDIVIDES"
+  ]
+ },
+ "VaeDecodeStructureTrellis2": {
+  "input": {
+   "optional": {},
+   "required": {
+    "resolution": "COMBO",
+    "samples": "LATENT",
+    "vae": "VAE"
+   }
+  },
+  "output": [
+   "VOXEL"
+  ]
+ },
+ "VaeDecodeTextureTrellis": {
+  "input": {
+   "optional": {},
+   "required": {
+    "samples": "LATENT",
+    "shape_subdivides": "SHAPE_SUBDIVIDES",
+    "vae": "VAE"
+   }
+  },
+  "output": [
+   "VOXEL"
+  ]
+ }
+}

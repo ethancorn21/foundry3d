@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>foundry3d studio</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2314161a'/%3E%3Cpath d='M16 5l9 5v12l-9 5-9-5V10z' fill='none' stroke='%23e8a04c' stroke-width='2'/%3E%3Cpath d='M7 10l9 5 9-5M16 15v12' fill='none' stroke='%23e8a04c' stroke-width='2'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/style.css">
+<script type="importmap">
+{"imports": {"three": "/static/vendor/three.module.min.js", "three/addons/": "/static/vendor/addons/"}}
+</script>
+</head>
+<body>
+<div class="app">
+  <header class="bar">
+    <div class="brand">
+      <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 4l10 5.5v13L16 28 6 22.500v-13z M6 9.500l10 5.500 10-5.500 M16 15v13" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+      <span>foundry3d</span><em>studio</em>
+    </div>
+    <div class="environment" id="environment" title="Environment check"><span class="dot"></span><span id="environment-text">checking environment</span></div>
+  </header>
+
+  <aside class="panel create" aria-label="Create">
+    <form id="create" autocomplete="off">
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" id="tab-prompt" aria-selected="true">Prompt</button>
+        <button type="button" role="tab" id="tab-image" aria-selected="false">Image</button>
+      </div>
+      <div id="source-prompt">
+        <label class="field">
+          <span>Describe one object</span>
+          <textarea id="prompt" rows="4" placeholder="ornate Roman terracotta oil lamp with relief handle"></textarea>
+        </label>
+      </div>
+      <div id="source-image" hidden>
+        <div class="drop" id="drop" tabindex="0" role="button" aria-label="Choose or drop a picture">
+          <img id="drop-preview" alt="" hidden>
+          <div id="drop-hint"><strong>Drop a picture</strong><span>or click to choose. PNG, JPEG or WebP of one object.</span></div>
+          <input type="file" id="file" accept="image/png,image/jpeg,image/webp" hidden>
+        </div>
+      </div>
+
+      <fieldset class="field">
+        <legend>Material</legend>
+        <div class="chips" id="materials"></div>
+        <p class="hint" id="material-hint"></p>
+      </fieldset>
+
+      <fieldset class="field">
+        <legend>Plinth</legend>
+        <div class="chips" id="plinths"></div>
+      </fieldset>
+
+      <label class="field">
+        <span>Triangle budget <output id="tris-out">15,000</output></span>
+        <input type="range" id="tris" min="1000" max="100000" step="500" value="15000">
+      </label>
+
+      <div class="row">
+        <label class="field">
+          <span>Texture</span>
+          <select id="texture"></select>
+        </label>
+        <label class="field">
+          <span>Seed</span>
+          <input type="number" id="seed" value="42" min="0" step="1">
+        </label>
+        <label class="field">
+          <span>Size (m)</span>
+          <input type="number" id="size" value="1" min="0.01" step="0.01">
+        </label>
+      </div>
+
+      <button type="submit" class="primary" id="go">Generate asset</button>
+      <p class="hint" id="form-note" role="status"></p>
+    </form>
+
+    <section class="progress" id="progress">
+      <h2><span id="job-label">Job</span><span class="state" id="job-state"></span></h2>
+      <ol class="steps" id="steps"></ol>
+      <p class="hint error" id="job-error" hidden></p>
+      <details class="log"><summary>Finishing log</summary><pre id="job-log"></pre></details>
+    </section>
+  </aside>
+
+  <main class="stage">
+    <div class="viewport" id="viewport">
+      <canvas id="canvas"></canvas>
+      <div class="empty" id="empty">
+        <strong>No asset loaded</strong>
+        <span>Generate one on the left or pick one from the history.</span>
+      </div>
+      <div class="overlay" id="overlay" hidden></div>
+      <div class="tools">
+        <button type="button" id="tool-spin" aria-pressed="true" title="Turntable">Turntable</button>
+        <button type="button" id="tool-wire" aria-pressed="false" title="Wireframe">Wireframe</button>
+        <button type="button" id="tool-grid" aria-pressed="true" title="Ground grid">Grid</button>
+        <button type="button" id="tool-box" aria-pressed="false" title="Bounding box and quality overlay">Bounds + QA</button>
+        <select id="tool-light" title="Lighting"></select>
+        <a class="download" id="download" hidden>Download .glb</a>
+      </div>
+    </div>
+    <section class="gallery" id="gallery" hidden>
+      <div class="gallery-head">
+        <h2>Contact sheet</h2>
+        <a id="sheet-link" target="_blank" rel="noopener">Open full sheet</a>
+      </div>
+      <div class="views" id="views"></div>
+    </section>
+  </main>
+
+  <aside class="panel history" aria-label="Asset history">
+    <h2>History <span class="count" id="history-count"></span></h2>
+    <div class="cards" id="history"></div>
+    <p class="hint" id="history-empty" hidden>Finished assets appear here.</p>
+    <p class="hint path" id="library"></p>
+  </aside>
+</div>
+
+<div class="lightbox" id="lightbox" hidden>
+  <button type="button" class="close" id="lightbox-close" aria-label="Close">&times;</button>
+  <img id="lightbox-image" alt="">
+  <p id="lightbox-caption"></p>
+</div>
+
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>

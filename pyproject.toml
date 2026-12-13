@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "foundry3d"
+version = "0.1.0"
+description = "Local prompt-to-game-ready-3D pipeline: Qwen-Image 2.1, BiRefNet, MoGe-2, DINOv3, Pixal3D, TRELLIS.2 and Blender behind one CLI, web studio, Python API and MCP server."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Ethan Law Corn" }]
+keywords = ["3d", "text-to-3d", "image-to-3d", "comfyui", "blender", "trellis", "pixal3d", "mcp", "gamedev", "pbr"]
+classifiers = [
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
+dependencies = [
+  "numpy>=1.24",
+  "pillow>=10.1",
+  "scipy>=1.10",
+  "tomli>=2.0; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+foundry3d = "foundry3d.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/ethancorn21/foundry3d"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/foundry3d"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

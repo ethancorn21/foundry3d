@@ -1,0 +1,1030 @@
+import argparse
+import json
+import math
+import os
+import sys
+
+import bmesh
+import bpy
+import numpy as np
+from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
+from mathutils.geometry import convex_hull_2d
+
+CAGE_VOXEL = 0.0016
+STRAY = 0.002
+SHEET_RIM = 60
+WELD = 1e-5
+SLIVER, SLIVER_PASSES = 1e-6, 6
+SOUND_SHARE = 0.3
+FOLD, FOLD_PASSES = -0.2, 6
+VIEWS = (('front', 0, 8, 1.0, 0.5), ('quarter', 40, 22, 1.0, 0.5), ('side', 90, 8, 1.0, 0.5), ('back', 180, 8, 1.0, 0.5), ('top', 20, 76, 1.0, 0.5), ('detail', 30, 14, 2.0, 0.7), ('base_contact', 25, 3, 2.0, 0.08))
+VIEW_SIDE, VIEW_LENS, VIEW_SAMPLES, VIEW_FIT = 640, 85.0, 48, 0.88
+FLAT_CARD, FLAT_CARD_SPREAD = 0.015, 0.6
+CREASE = math.radians(58)
+FLAT_NORMAL = (0.5, 0.5, 1.0)
+STEEPEST_RELIEF = 0.75
+SPARE_WEIGHT, SPARE_OVERSHOOT, SPARE_LEAST = 0.5, 1.03, 0.25
+THIN = 0.03
+RELAX = 10
+SMALLEST_CHART = 40
+AXES = [Vector(v) for v in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1))]
+ATTEMPTS = ((0.0, 1.0), (0.0, 0.97), (0.0, 0.94), (0.0, 0.9), (1.0, 1.0), (1.15, 0.985), (1.3, 0.97), (1.45, 0.955), (1.6, 0.94))
+PITCH, ROLL, TILT_STEPS, TILT_GAIN = 35.0, 10.0, (1.0, 0.1), 1.3
+RESTING = 0.004
+LOW_ZONE, LEVEL_BIN, UPWARD = 0.2, 0.002, 0.8
+BASE_AREA, BASE_RUN, BASE_GAP = 0.012, 0.03, 2
+OUTLINE_STEP, OUTLINE_SOLES, OUTLINE_RIM, OUTLINE_WAIST, SECTORS = 0.004, 3, 10, 15, 48
+BASE_FILL, BASE_KEPT, BASE_WAIST = 0.55, 0.8, 0.62
+NATIVE_SHRINK, GUTTER, UNPAINTED = 2, 24, 0.04
+COLOUR_QUALITY = 90
+UV_CRUSH = 0.05
+ALONE_APART, ALONE_ROW = 3.0, 64
+CAGE_OUT, CAGE_REACH = 0.025, 0.07
+MEND_HOLE, MEND_PASSES = 0, 8
+CUT_ABOVE, BARE_CUT = 0.004, 0.004
+SINK, PLINTH_MARGIN, PLINTH_BEVEL, PLINTH_SIDES, PLINTH_SHADE = 0.003, 0.022, 0.2, 48, 0.8
+SETTLE = 0.001
+CONTACT = 0.002
+SPARSE = 8
+NEAREST_BATCH = 200000
+SHADE_RANGE = (0.35, 1.6)
+LUMA = (0.2126, 0.7152, 0.0722)
+DEFAULT_ROUGHNESS = 0.6
+NO_ZONE = 1e9
+TAILS = {'colour': '_basecolor.jpg', 'finish': '_orm.png', 'normal': '_normal.png'}
+
+
+def say(text):
+    print(f'[finish] {text}', flush=True)
+
+
+def islands(bm):
+    seen = set()
+    for start in bm.faces:
+        if start in seen:
+            continue
+        stack, group = [start], []
+        seen.add(start)
+        while stack:
+            face = stack.pop()
+            group.append(face)
+            for edge in face.edges:
+                for other in edge.link_faces:
+                    if other not in seen:
+                        seen.add(other)
+                        stack.append(other)
+        yield group
+
+
+def signed_volume(group):
+    origin = group[0].verts[0].co
+    total = 0.0
+    for face in group:
+        spokes = [v.co - origin for v in face.verts]
+        for k in range(1, len(spokes) - 1):
+            total += spokes[0].dot(spokes[k].cross(spokes[k + 1])) / 6.0
+    return total
+
+
+def folded(bm):
+    bm.normal_update()
+    bent = []
+    for face in bm.faces:
+        around = [g for e in face.edges for g in e.link_faces if g is not face]
+        if len(around) == 3 and face.normal.dot(around[0].normal + around[1].normal + around[2].normal) < 3 * FOLD:
+            bent.append(face)
+    return bent
+
+
+def audit(mesh):
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    groups = list(islands(bm))
+    report = {
+        'triangles': sum(len(f.verts) - 2 for f in bm.faces),
+        'vertices': len(bm.verts),
+        'solids': len(groups),
+        'nonManifoldEdges': sum(len(e.link_faces) != 2 for e in bm.edges),
+        'insideOutSolids': sum(signed_volume(g) < -1e-12 for g in groups),
+        'volume': round(sum(signed_volume(g) for g in groups), 6),
+        'foldedFaces': len(folded(bm)),
+    }
+    bm.free()
+    return report
+
+
+def activate(obj, others=()):
+    bpy.ops.object.select_all(action='DESELECT')
+    for other in others:
+        other.select_set(True)
+    obj.select_set(True)
+    bpy.context.view_layer.objects.active = obj
+
+
+def bring_in(path, yaw):
+    bpy.ops.import_scene.gltf(filepath=path)
+    parts = [o for o in bpy.context.scene.objects if o.type == 'MESH']
+    if not parts:
+        raise SystemExit('the raw file holds no mesh')
+    activate(parts[0], parts[1:])
+    if len(parts) > 1:
+        bpy.ops.object.join()
+    obj = bpy.context.view_layer.objects.active
+    obj.data.transform(Matrix.Rotation(math.radians(yaw), 4, 'Z') @ obj.matrix_world)
+    obj.matrix_world = Matrix.Identity(4)
+    return obj
+
+
+def native_maps(obj):
+    found = {}
+    for material in obj.data.materials:
+        if not material or not material.node_tree:
+            continue
+        for node in material.node_tree.nodes:
+            if node.type != 'TEX_IMAGE' or not node.image:
+                continue
+            for link in (l for out in node.outputs for l in out.links):
+                kind = 'colour' if link.to_socket.name == 'Base Color' else 'normal' if link.to_node.type == 'NORMAL_MAP' else 'finish' if link.to_node.type in ('SEPARATE_COLOR', 'SEPRGB') else None
+                if kind:
+                    found[kind] = node.image
+    if 'colour' not in found:
+        raise SystemExit('the raw mesh carries no base colour map')
+    return found
+
+
+def drop_strays(bm):
+    groups = [(signed_volume(g), g) for g in islands(bm)]
+    largest, body = max(groups, key=lambda item: len(item[1]))
+    if largest < 0:
+        bmesh.ops.reverse_faces(bm, faces=bm.faces)
+        groups = [(-volume, g) for volume, g in groups]
+        largest = -largest
+    sheets = [g for _, g in groups if g is not body and sum(e.is_boundary for f in g for e in f.edges) > SHEET_RIM]
+    small = [g for volume, g in groups if g is not body and volume < STRAY * largest]
+    bmesh.ops.delete(bm, geom=list({f for g in sheets + small for f in g}), context='FACES')
+    bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context='VERTS')
+    return len(groups)
+
+
+def extent(bm):
+    points = np.array([v.co for v in bm.verts], dtype=np.float64)
+    return points.min(axis=0), points.max(axis=0)
+
+
+def stand(bm):
+    low, high = extent(bm)
+    scale = 1.0 / max(high[2] - low[2], 1e-9)
+    shift = Vector(((low[0] + high[0]) / 2, (low[1] + high[1]) / 2, low[2]))
+    for v in bm.verts:
+        v.co = (v.co - shift) * scale
+
+
+def squared(bm):
+    spots = np.array([(v.co.x, v.co.y) for v in bm.verts])
+    values, axes = np.linalg.eigh(np.cov((spots - spots.mean(axis=0)).T))
+    long_axis = axes[:, values.argmax()]
+    turn = math.atan2(long_axis[1], long_axis[0])
+    turn = turn - math.pi * round(turn / math.pi)
+    bmesh.ops.rotate(bm, verts=bm.verts, cent=(0.0, 0.0, 0.0), matrix=Matrix.Rotation(-turn, 3, 'Z'))
+    return math.degrees(turn)
+
+
+def resting(points, tall, across, angle):
+    heights = points[:, across] * math.sin(angle) + points[:, 2] * math.cos(angle)
+    return int((heights < heights.min() + RESTING * tall).sum())
+
+
+def levelled(bm):
+    points = np.array([v.co for v in bm.verts], dtype=np.float64)
+    tall = float(np.ptp(points[:, 2]))
+    tilt = []
+    for across, reach in ((1, PITCH), (0, ROLL), (1, 3.0)):
+        best, span = 0.0, reach
+        for step in TILT_STEPS:
+            tries = np.arange(best - span, best + span + step / 2, step)
+            best = float(max(tries, key=lambda degrees: (resting(points, tall, across, math.radians(degrees)), -abs(degrees))))
+            span = step
+        if resting(points, tall, across, math.radians(best)) < TILT_GAIN * resting(points, tall, across, 0.0):
+            best = 0.0
+        angle = math.radians(best)
+        turned = points[:, across] * math.sin(angle) + points[:, 2] * math.cos(angle)
+        points[:, across] = points[:, across] * math.cos(angle) - points[:, 2] * math.sin(angle)
+        points[:, 2] = turned
+        tilt.append(round(best, 2))
+    for v, spot in zip(bm.verts, points):
+        v.co = spot
+    return tilt
+
+
+def base_top(bm):
+    levels = np.zeros(int(LOW_ZONE / LEVEL_BIN) + 1)
+    for f in bm.faces:
+        height = f.calc_center_median().z
+        if 0 <= height < LOW_ZONE and f.normal.z > UPWARD:
+            levels[int(height / LEVEL_BIN)] += f.calc_area()
+    wide = levels + np.roll(levels, 1) + np.roll(levels, -1)
+    wide[0], wide[-1] = levels[0] + levels[1], levels[-1] + levels[-2]
+    if wide.max() < BASE_AREA:
+        return 0.0
+    floor = max(BASE_AREA, 0.25 * wide.max())
+    last = int(np.argmax(wide >= floor))
+    reach = last
+    while reach + 1 < len(wide) and reach - last <= BASE_GAP:
+        reach += 1
+        if wide[reach] >= BASE_RUN * wide.max():
+            last = reach
+    return (last + 1) * LEVEL_BIN
+
+
+def base_profile(bm):
+    points = np.array([v.co for v in bm.verts if v.co.z < LOW_ZONE], dtype=np.float64)
+    level = np.clip((points[:, 2] / OUTLINE_STEP).astype(int), 0, None)
+    soles = points[level < OUTLINE_SOLES, :2]
+    if len(soles) < 3:
+        return 0.0
+    rim = soles[convex_hull_2d(soles.tolist())]
+    ground = 0.5 * abs(float(np.sum(rim[:, 0] * np.roll(rim[:, 1], -1) - np.roll(rim[:, 0], -1) * rim[:, 1])))
+    away = points[:, :2] - (soles.min(axis=0) + soles.max(axis=0)) / 2
+    sector = ((np.arctan2(away[:, 1], away[:, 0]) + math.pi) / (2 * math.pi) * SECTORS).astype(int) % SECTORS
+    reach = np.zeros((level.max() + 1, SECTORS))
+    np.maximum.at(reach, (level, sector), np.hypot(away[:, 0], away[:, 1]))
+    outline = (reach ** 2).sum(axis=1) * math.pi / SECTORS
+    full = float(outline[:OUTLINE_RIM].max())
+    narrow = np.nonzero(outline < BASE_KEPT * full)[0]
+    if full < BASE_FILL * ground or not len(narrow):
+        return 0.0
+    top = int(narrow[0])
+    if outline[top:top + OUTLINE_WAIST].min() > BASE_WAIST * full:
+        return 0.0
+    return top * OUTLINE_STEP
+
+
+def cut_off(bm, height):
+    cut = bmesh.ops.bisect_plane(bm, geom=list(bm.verts) + list(bm.edges) + list(bm.faces), dist=1e-7, plane_co=(0.0, 0.0, height), plane_no=(0.0, 0.0, 1.0), clear_inner=True)
+    rim = [e for e in cut['geom_cut'] if isinstance(e, bmesh.types.BMEdge)]
+    bmesh.ops.triangle_fill(bm, use_beauty=True, edges=rim, normal=(0.0, 0.0, -1.0))
+    bmesh.ops.holes_fill(bm, edges=[e for e in bm.edges if e.is_boundary], sides=0)
+    bmesh.ops.triangulate(bm, faces=bm.faces)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.verts.ensure_lookup_table()
+    feet = [v.co for v in bm.verts if v.co.z < height + 1e-5]
+    return (min(p.x for p in feet), max(p.x for p in feet), min(p.y for p in feet), max(p.y for p in feet))
+
+
+def mend(mesh, spec):
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-6)
+    solids = drop_strays(bm)
+    tilt = levelled(bm) if spec['level'] else [0.0, 0.0, 0.0]
+    if spec['align']:
+        say(f'turned {-squared(bm):.1f} degrees to square the long axis')
+    stand(bm)
+    bm.normal_update()
+    base = spec['base']
+    found = (base_top(bm) or base_profile(bm)) if base == 'strip' else float(base) if base not in ('auto', 'keep') else 0.0
+    reach = cut_off(bm, found + CUT_ABOVE if found > 0 else BARE_CUT)
+    drop_strays(bm)
+    low, high = extent(bm)
+    scale = 1.0 / max(high - low)
+    lift = spec['plinth_height'] - SINK if spec['plinth'] != 'none' else 0.0
+    middle = ((reach[0] + reach[1]) / 2, (reach[2] + reach[3]) / 2) if spec['plinth'] != 'none' else ((low[0] + high[0]) / 2, (low[1] + high[1]) / 2)
+    centre = Vector((middle[0], middle[1], low[2]))
+    for v in bm.verts:
+        v.co = (v.co - centre) * scale + Vector((0.0, 0.0, lift))
+    low, high = extent(bm)
+    bm.to_mesh(mesh)
+    bm.free()
+    mesh.polygons.foreach_set('use_smooth', [True] * len(mesh.polygons))
+    footprint = ((reach[1] - reach[0]) * scale, (reach[3] - reach[2]) * scale)
+    return {'solids': solids, 'tilt': tilt, 'baseCut': round(found, 4), 'size': [float(s) for s in high - low], 'footprint': footprint}
+
+
+def plinth_rings(kind, footprint, tall):
+    wide, deep = footprint[0] + 2 * PLINTH_MARGIN, footprint[1] + 2 * PLINTH_MARGIN
+    if kind == 'cylinder':
+        radius = math.hypot(footprint[0], footprint[1]) / 2 + PLINTH_MARGIN
+        ring = lambda inset, height: [((radius - inset) * math.cos(2 * math.pi * k / PLINTH_SIDES), (radius - inset) * math.sin(2 * math.pi * k / PLINTH_SIDES), height) for k in range(PLINTH_SIDES)]
+        return [ring(0.0, 0.0), ring(0.0, tall)], (2 * radius, 2 * radius, tall)
+    ring = lambda inset, height: [(x, y, height) for x, y in ((-(wide / 2 - inset), -(deep / 2 - inset)), (wide / 2 - inset, -(deep / 2 - inset)), (wide / 2 - inset, deep / 2 - inset), (-(wide / 2 - inset), deep / 2 - inset))]
+    if kind == 'beveled':
+        bevel = tall * PLINTH_BEVEL
+        return [ring(0.0, 0.0), ring(0.0, tall - bevel), ring(bevel, tall)], (wide, deep, tall)
+    return [ring(0.0, 0.0), ring(0.0, tall)], (wide, deep, tall)
+
+
+def plinth_mesh(name, kind, footprint, tall):
+    spots, size = plinth_rings(kind, footprint, tall)
+    bm = bmesh.new()
+    rings = [[bm.verts.new(spot) for spot in ring] for ring in spots]
+    bm.faces.new(rings[0][::-1])
+    bm.faces.new(rings[-1])
+    for lower, upper in zip(rings, rings[1:]):
+        for k in range(len(lower)):
+            bm.faces.new((lower[k], lower[(k + 1) % len(lower)], upper[(k + 1) % len(lower)], upper[k]))
+    bmesh.ops.triangulate(bm, faces=bm.faces)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    mesh = bpy.data.meshes.new(name)
+    bm.to_mesh(mesh)
+    bm.free()
+    obj = bpy.data.objects.new(name, mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj, size
+
+
+def shell(obj, voxel):
+    activate(obj)
+    remesh = obj.modifiers.new('shell', 'REMESH')
+    remesh.mode, remesh.voxel_size, remesh.adaptivity = 'VOXEL', voxel, 0.0
+    bpy.ops.object.modifier_apply(modifier=remesh.name)
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    drop_strays(bm)
+    bmesh.ops.triangulate(bm, faces=bm.faces)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    bm.to_mesh(obj.data)
+    bm.free()
+
+
+def triangle_count(mesh):
+    return sum(len(p.vertices) - 2 for p in mesh.polygons)
+
+
+def thin_weights(mesh):
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bm.normal_update()
+    tree = BVHTree.FromBMesh(bm)
+    weights = {}
+    for v in bm.verts:
+        inward = -v.normal
+        hit = tree.ray_cast(v.co + inward * 1e-4, inward, THIN)
+        if hit[0] is not None:
+            weights[v.index] = SPARE_WEIGHT * (1.0 - hit[3] / THIN)
+    bm.free()
+    return weights
+
+
+def spared_weights(mesh, protect, focus):
+    if protect == 'top':
+        return {v.index: SPARE_WEIGHT for v in mesh.vertices if v.co.z > focus}
+    if protect == 'thin':
+        return thin_weights(mesh)
+    return {}
+
+
+def collapse(obj, tris, protect, focus, keep):
+    count = triangle_count(obj.data)
+    if count <= tris:
+        return
+    activate(obj)
+    weights = spared_weights(obj.data, protect, focus) if keep > 0 else {}
+    if not weights:
+        keep = 0.0
+    whole = obj.data.copy()
+    while True:
+        thin = obj.modifiers.new('thin', 'DECIMATE')
+        thin.ratio = tris / count
+        if keep > 0:
+            spared = obj.vertex_groups.new(name='spared')
+            for index, weight in weights.items():
+                spared.add([index], weight, 'REPLACE')
+            thin.vertex_group = spared.name
+            thin.invert_vertex_group = True
+            thin.vertex_group_factor = keep
+        bpy.ops.object.modifier_apply(modifier=thin.name)
+        obj.vertex_groups.clear()
+        if keep <= 0 or triangle_count(obj.data) <= tris * SPARE_OVERSHOOT:
+            break
+        say(f'protecting {protect} features by {keep} left {triangle_count(obj.data)} triangles for a target of {tris}; trying half')
+        keep = keep / 2 if keep > SPARE_LEAST else 0.0
+        spent = obj.data
+        obj.data = whole.copy()
+        bpy.data.meshes.remove(spent)
+    bpy.data.meshes.remove(whole)
+
+
+def thinned(source, tris, voxel, protect, focus, keep):
+    obj = source.copy()
+    obj.data = source.data.copy()
+    bpy.context.scene.collection.objects.link(obj)
+    obj.data.materials.clear()
+    while obj.data.uv_layers:
+        obj.data.uv_layers.remove(obj.data.uv_layers[0])
+    if voxel:
+        shell(obj, voxel)
+    collapse(obj, tris, protect, focus, keep)
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=WELD)
+    bmesh.ops.dissolve_degenerate(bm, edges=bm.edges, dist=WELD)
+    bmesh.ops.triangulate(bm, faces=bm.faces)
+    for _ in range(SLIVER_PASSES):
+        shortest = {min(f.edges, key=lambda e: e.calc_length()) for f in bm.faces if f.calc_area() < SLIVER}
+        if not shortest:
+            break
+        bmesh.ops.collapse(bm, edges=list(shortest))
+        bmesh.ops.triangulate(bm, faces=bm.faces)
+    for _ in range(FOLD_PASSES):
+        bent = folded(bm)
+        if not bent:
+            break
+        bmesh.ops.collapse(bm, edges=list({min(f.edges, key=lambda e: e.calc_length()) for f in bent}))
+        bmesh.ops.triangulate(bm, faces=bm.faces)
+    for _ in range(MEND_PASSES):
+        crowded = {f for e in bm.edges if len(e.link_faces) > 2 for f in e.link_faces} | {f for v in bm.verts if not v.is_manifold and not v.is_boundary for f in v.link_faces}
+        if crowded:
+            bmesh.ops.delete(bm, geom=list(crowded), context='FACES')
+        bmesh.ops.delete(bm, geom=[e for e in bm.edges if not e.link_faces], context='EDGES')
+        bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_edges], context='VERTS')
+        rim = [e for e in bm.edges if e.is_boundary]
+        if not rim:
+            break
+        bmesh.ops.holes_fill(bm, edges=rim, sides=MEND_HOLE)
+        bmesh.ops.triangulate(bm, faces=bm.faces)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    inverted = [f for group in islands(bm) if signed_volume(group) < 0 for f in group]
+    if inverted:
+        bmesh.ops.reverse_faces(bm, faces=inverted)
+    bm.to_mesh(obj.data)
+    bm.free()
+    return obj
+
+
+def closed_low(source, tris, sound, protect, focus, keep):
+    spare = None
+    for coarser, share in ATTEMPTS:
+        voxel = CAGE_VOXEL * coarser
+        obj = thinned(source, round(tris * share), voxel, protect, focus, keep)
+        report = audit(obj.data)
+        closed = not report['nonManifoldEdges'] and not report['insideOutSolids'] and report['volume'] > sound
+        if closed and not report['foldedFaces']:
+            if spare:
+                bpy.data.objects.remove(spare[0], do_unlink=True)
+            return obj, voxel
+        where = f'a {voxel:.4f} shell' if voxel else 'the raw surface'
+        say(f'low mesh of {round(tris * share)} triangles from {where} left {report["nonManifoldEdges"]} open edges, {report["insideOutSolids"]} inside-out solids, {report["foldedFaces"]} folded faces, volume {report["volume"]}; trying the next wrap')
+        if closed and (not spare or report['foldedFaces'] < spare[2]):
+            if spare:
+                bpy.data.objects.remove(spare[0], do_unlink=True)
+            spare = (obj, voxel, report['foldedFaces'])
+        else:
+            bpy.data.objects.remove(obj, do_unlink=True)
+    if spare:
+        say(f'kept the closed mesh with the fewest folded faces ({spare[2]})')
+        return spare[0], spare[1]
+    raise SystemExit('no closed mesh after decimation; raise --tris or try another seed')
+
+
+def settle(obj):
+    mesh = obj.data
+    before = mesh.copy()
+    lowest = min(v.co.z for v in mesh.vertices)
+    for v in mesh.vertices:
+        v.co.z = 0.0 if v.co.z - lowest < SETTLE else v.co.z - lowest
+    report = audit(mesh)
+    if report['nonManifoldEdges'] or report['insideOutSolids'] or report['foldedFaces']:
+        obj.data = before
+        bpy.data.meshes.remove(mesh)
+        for v in obj.data.vertices:
+            v.co.z -= lowest
+    else:
+        bpy.data.meshes.remove(before)
+    obj.data.update()
+
+
+def charted(bm):
+    label = {f: max(range(6), key=lambda k: f.normal.dot(AXES[k])) for f in bm.faces}
+    around = {f: [g for e in f.edges for g in e.link_faces if g is not f] for f in bm.faces}
+    for _ in range(RELAX):
+        for f in bm.faces:
+            votes = [label[g] for g in around[f]]
+            if not votes:
+                continue
+            lead = max(set(votes), key=votes.count)
+            if votes.count(lead) * 2 > len(votes):
+                label[f] = lead
+    while True:
+        seen, merged = set(), False
+        for start in bm.faces:
+            if start in seen:
+                continue
+            seen.add(start)
+            stack, patch, border = [start], [], {}
+            while stack:
+                f = stack.pop()
+                patch.append(f)
+                for g in around[f]:
+                    if label[g] != label[start]:
+                        border[label[g]] = border.get(label[g], 0) + 1
+                    elif g not in seen:
+                        seen.add(g)
+                        stack.append(g)
+            if len(patch) < SMALLEST_CHART and border:
+                lead = max(border, key=border.get)
+                for f in patch:
+                    label[f] = lead
+                merged = True
+        if not merged:
+            return label
+
+
+def crushed(mesh, mirrored=False):
+    starts = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get('loop_start', starts)
+    area = np.empty(len(mesh.polygons), dtype=np.float64)
+    mesh.polygons.foreach_get('area', area)
+    charts = np.empty(len(mesh.loops) * 2, dtype=np.float64)
+    mesh.uv_layers[0].data.foreach_get('uv', charts)
+    a, b, c = (charts.reshape(-1, 2)[starts + k] for k in range(3))
+    share = ((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])) / np.maximum(area, 1e-12)
+    usual = float(np.median(share))
+    if not usual:
+        return np.zeros(len(share), dtype=bool)
+    return (np.abs(share) if mirrored else share / usual * abs(usual)) < UV_CRUSH * abs(usual)
+
+
+def alone(mesh, chosen):
+    layer = mesh.uv_layers[0].data
+    for k in np.nonzero(chosen)[0]:
+        face = mesh.polygons[int(k)]
+        a, b, c = (mesh.vertices[v].co for v in face.vertices)
+        along = (b - a).normalized()
+        reach = (c - a).dot(along)
+        rise = ((c - a) - along * reach).length
+        for loop, spot in zip(face.loop_indices, ((0.0, 0.0), ((b - a).length, 0.0), (reach, rise))):
+            layer[loop].uv = (spot[0] + ALONE_APART * (1 + k % ALONE_ROW), spot[1] + ALONE_APART * (1 + k // ALONE_ROW))
+
+
+def unwrap(obj, texture, focus, zoom):
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    label = charted(bm)
+    for e in bm.edges:
+        e.seam = len({(label[f], f.calc_center_median().z > focus) for f in e.link_faces}) > 1
+    bm.to_mesh(obj.data)
+    bm.free()
+    activate(obj)
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.uv.unwrap(method='ANGLE_BASED', margin=0.0)
+    bpy.ops.uv.average_islands_scale()
+    bpy.ops.object.mode_set(mode='OBJECT')
+    folded = crushed(obj.data)
+    if folded.any():
+        bpy.ops.object.mode_set(mode='EDIT')
+        bm = bmesh.from_edit_mesh(obj.data)
+        bm.faces.ensure_lookup_table()
+        for face, again in zip(bm.faces, folded):
+            face.select_set(bool(again))
+        bm.select_flush_mode()
+        bmesh.update_edit_mesh(obj.data)
+        bpy.ops.uv.smart_project(angle_limit=CREASE, island_margin=0.0, area_weight=0.0)
+        bpy.ops.mesh.select_all(action='SELECT')
+        bpy.ops.uv.select_all(action='SELECT')
+        bpy.ops.uv.average_islands_scale()
+        bpy.ops.object.mode_set(mode='OBJECT')
+        still = crushed(obj.data, True)
+        if still.any():
+            alone(obj.data, still)
+            bpy.ops.object.mode_set(mode='EDIT')
+            bpy.ops.mesh.select_all(action='SELECT')
+            bpy.ops.uv.select_all(action='SELECT')
+            bpy.ops.uv.average_islands_scale()
+            bpy.ops.object.mode_set(mode='OBJECT')
+        say(f'{int(folded.sum())} faces the unwrap crushed or folded were laid out again flat, {int(still.sum())} of them one by one')
+    if zoom != 1.0:
+        layer = obj.data.uv_layers[0].data
+        for face in obj.data.polygons:
+            if face.center.z > focus:
+                for k in face.loop_indices:
+                    layer[k].uv = layer[k].uv * zoom
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.uv.pack_islands(rotate=True, margin_method='FRACTION', margin=5.0 / texture)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    obj.data.uv_layers[0].name = 'UVMap'
+
+
+def lit(tree, result):
+    glow = tree.nodes.new('ShaderNodeEmission')
+    tree.links.new(result, glow.inputs['Color'])
+    out = tree.nodes.new('ShaderNodeOutputMaterial')
+    tree.links.new(glow.outputs['Emission'], out.inputs['Surface'])
+
+
+def picture(tree, image):
+    node = tree.nodes.new('ShaderNodeTexImage')
+    node.image = image
+    return node.outputs['Color']
+
+
+def shaded(name):
+    material = bpy.data.materials.new(f'{name}_shade')
+    material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.clear()
+    shade = tree.nodes.new('ShaderNodeAmbientOcclusion')
+    shade.samples, shade.inputs['Distance'].default_value = 24, 0.07
+    pack = tree.nodes.new('ShaderNodeCombineColor')
+    tree.links.new(shade.outputs['AO'], pack.inputs['Red'])
+    pack.inputs['Green'].default_value, pack.inputs['Blue'].default_value = 0.5, 0.5
+    lit(tree, pack.outputs['Color'])
+    return material
+
+
+def carved(name, maps, flat):
+    material = bpy.data.materials.new(f'{name}_carved')
+    material.use_nodes = True
+    tree = material.node_tree
+    if not flat and 'normal' in maps:
+        bump = tree.nodes.new('ShaderNodeNormalMap')
+        tree.links.new(picture(tree, maps['normal']), bump.inputs['Color'])
+        tree.links.new(bump.outputs['Normal'], tree.nodes['Principled BSDF'].inputs['Normal'])
+    return material
+
+
+def grid(image):
+    wide, tall = image.size
+    pixels = np.empty(wide * tall * 4, dtype=np.float32)
+    image.pixels.foreach_get(pixels)
+    return pixels.reshape(tall, wide, 4)
+
+
+def patch_misses(image, fill, covered):
+    pixels = grid(image).reshape(-1, 4)
+    missed = pixels[:, :3].max(axis=1) < 0.004
+    if fill:
+        missed |= pixels[:, 2] < STEEPEST_RELIEF
+    if (~missed).any():
+        pixels[missed, :3] = fill if fill else np.median(pixels[~missed, :3], axis=0)
+    pixels[:, 3] = 1.0
+    image.pixels.foreach_set(pixels.ravel())
+    image.update()
+    return int((missed & covered.ravel()).sum())
+
+
+def located(low, texture):
+    material = bpy.data.materials.new('located')
+    material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.clear()
+    place = tree.nodes.new('ShaderNodeNewGeometry')
+    packed = tree.nodes.new('ShaderNodeVectorMath')
+    packed.operation = 'MULTIPLY_ADD'
+    packed.inputs[1].default_value, packed.inputs[2].default_value = (0.25, 0.25, 0.25), (0.5, 0.5, 0.5)
+    tree.links.new(place.outputs['Position'], packed.inputs[0])
+    lit(tree, packed.outputs[0])
+    image = bpy.data.images.new('located', texture, texture, alpha=False, float_buffer=True)
+    image.colorspace_settings.name = 'Non-Color'
+    node = tree.nodes.new('ShaderNodeTexImage')
+    node.image = image
+    tree.nodes.active = node
+    low.data.materials.clear()
+    low.data.materials.append(material)
+    bake_settings = bpy.context.scene.render.bake
+    bake_settings.use_selected_to_active, bake_settings.margin = False, 0
+    activate(low)
+    bpy.ops.object.bake(type='EMIT')
+    bake_settings.use_selected_to_active, bake_settings.margin = True, GUTTER
+    packed_spots = grid(image)[:, :, :3]
+    covered = packed_spots.max(axis=2) > 0.01
+    spots = (packed_spots[covered].astype(np.float64) - 0.5) * 4.0
+    bpy.data.images.remove(image)
+    return covered, spots
+
+
+def nearest_texels(figure, spots):
+    mesh = figure.data
+    corners = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.loops.foreach_get('vertex_index', corners)
+    if len(corners) != 3 * len(mesh.polygons):
+        raise SystemExit('the raw surface is not all triangles')
+    points = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
+    mesh.vertices.foreach_get('co', points)
+    points = points.reshape(-1, 3)
+    starts = np.empty(len(mesh.polygons), dtype=np.int32)
+    mesh.polygons.foreach_get('loop_start', starts)
+    charts = np.empty(len(mesh.loops) * 2, dtype=np.float64)
+    mesh.uv_layers[0].data.foreach_get('uv', charts)
+    charts = charts.reshape(-1, 2)
+    faces = corners[starts[:, None] + np.arange(3)]
+    tree = BVHTree.FromPolygons(points.tolist(), faces.tolist())
+    found = np.empty((len(spots), 2), dtype=np.float64)
+    for first in range(0, len(spots), NEAREST_BATCH):
+        hits = [tree.find_nearest(spot) for spot in spots[first:first + NEAREST_BATCH].tolist()]
+        index = np.array([hit[2] for hit in hits])
+        spot = np.array([hit[0] for hit in hits])
+        a, b, c = (points[faces[index, k]] for k in range(3))
+        u, v, w = b - a, c - a, spot - a
+        uu, uv, vv, wu, wv = (np.einsum('ij,ij->i', p, q) for p, q in ((u, u), (u, v), (v, v), (w, u), (w, v)))
+        scale = np.maximum(uu * vv - uv * uv, 1e-30)
+        second, third = (vv * wu - uv * wv) / scale, (uu * wv - uv * wu) / scale
+        weights = np.stack((1.0 - second - third, second, third), axis=1)
+        found[first:first + NEAREST_BATCH] = np.einsum('ik,ikj->ij', weights, charts[starts[index][:, None] + np.arange(3)])
+    return found
+
+
+def sampled(image, charts):
+    pixels = grid(image)
+    tall, wide = pixels.shape[0] // NATIVE_SHRINK, pixels.shape[1] // NATIVE_SHRINK
+    small = pixels[:tall * NATIVE_SHRINK, :wide * NATIVE_SHRINK].reshape(tall, NATIVE_SHRINK, wide, NATIVE_SHRINK, 4).mean(axis=(1, 3))
+    return small[np.clip((charts[:, 1] * tall).astype(int), 0, tall - 1), np.clip((charts[:, 0] * wide).astype(int), 0, wide - 1), :3]
+
+
+def spread(values, known, fill):
+    for _ in range(GUTTER):
+        total, count = np.zeros_like(values), np.zeros(known.shape, dtype=np.float32)
+        for down, across in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
+            near = np.roll(known, (down, across), (0, 1))
+            total += np.roll(values, (down, across), (0, 1)) * near[:, :, None]
+            count += near
+        grown = ~known & (count > 0)
+        values[grown] = total[grown] / count[grown][:, None]
+        known = known | grown
+    values[~known] = fill
+    return values
+
+
+def lay(image, values, channels):
+    pixels = grid(image)
+    pixels[:, :, channels] = values
+    pixels[:, :, 3] = 1.0
+    image.pixels.foreach_set(pixels.ravel())
+    image.update()
+
+
+def styled(colour, finish, painted, look):
+    native = {'roughness': float(np.median(finish[painted, 0])) if painted.any() else DEFAULT_ROUGHNESS, 'metallic': float(np.median(finish[painted, 1])) if painted.any() else 0.0}
+    if look['tint'] and look['tint_strength'] > 0:
+        luma = colour @ np.array(LUMA, dtype=np.float32)
+        usual = float(np.median(luma[painted])) if painted.any() else 0.5
+        shade = np.clip(luma / max(usual, 1e-3), *SHADE_RANGE)[:, None]
+        tinted = np.clip(np.array(look['tint'], dtype=np.float32)[None, :] * shade, 0.0, 1.0)
+        colour = colour * (1.0 - look['tint_strength']) + tinted * look['tint_strength']
+    rough = finish[:, 0]
+    if look['roughness'] is not None:
+        rough = rough * (1.0 - look['roughness_mix']) + look['roughness'] * look['roughness_mix']
+    metal = finish[:, 1] if look['metallic'] is None else np.full(len(finish), look['metallic'], dtype=np.float32)
+    rough = np.clip(rough * look['roughness_scale'], 0.04, 1.0)
+    metal = np.clip(metal * look['metallic_scale'], 0.0, 1.0)
+    return colour.astype(np.float32), np.stack((rough, metal), axis=1).astype(np.float32), native
+
+
+def gpu_bake(scene):
+    scene.render.engine = 'CYCLES'
+    prefs = bpy.context.preferences.addons['cycles'].preferences
+    for kind in ('OPTIX', 'CUDA', 'METAL', 'HIP', 'ONEAPI'):
+        try:
+            prefs.compute_device_type = kind
+            prefs.get_devices()
+        except Exception:
+            continue
+        if any(d.type == kind for d in prefs.devices):
+            for d in prefs.devices:
+                d.use = d.type == kind
+            scene.cycles.device = 'GPU'
+            return kind
+    return 'CPU'
+
+
+def bake(figure, slab, low, maps, spec, folder, name):
+    scene = bpy.context.scene
+    texture, look = spec['texture'], spec['look']
+    device = gpu_bake(scene)
+    scene.cycles.samples = 24
+    scene.render.bake.use_selected_to_active = True
+    scene.render.bake.cage_extrusion = CAGE_OUT
+    scene.render.bake.max_ray_distance = CAGE_REACH
+    scene.render.bake.margin = GUTTER
+    covered, spots = located(low, texture)
+    seat = spots[:, 2] <= slab.dimensions.z + 1e-4 if slab else np.zeros(len(spots), dtype=bool)
+    charts = nearest_texels(figure, spots)
+    colour = sampled(maps['colour'], charts)
+    unpainted = colour.max(axis=1) <= UNPAINTED
+    finish = sampled(maps['finish'], charts)[:, 1:] if 'finish' in maps else np.tile(np.array((DEFAULT_ROUGHNESS, 0.0), dtype=np.float32), (len(spots), 1))
+    colour, finish, native = styled(colour, finish, ~unpainted & ~seat, look)
+    body = ~unpainted & ~seat
+    usual_colour = np.median(colour[body], axis=0) if body.any() else np.array((0.5, 0.5, 0.5))
+    usual_finish = np.median(finish[body], axis=0) if body.any() else np.array((DEFAULT_ROUGHNESS, 0.0))
+    seat_colour = np.array(spec['plinth_colour']) if spec['plinth_colour'] else usual_colour * PLINTH_SHADE
+    colour[seat], finish[seat] = seat_colour, usual_finish
+    painted = covered.copy()
+    painted[covered] = ~unpainted | seat
+    sheet = np.zeros((texture, texture, 3), dtype=np.float32)
+    sheet[covered] = colour
+    colour_sheet = spread(sheet, painted, usual_colour)
+    sheet = np.zeros((texture, texture, 2), dtype=np.float32)
+    sheet[covered] = finish
+    finish_sheet = spread(sheet, painted, usual_finish)
+    say(f'{name}: colour and finish of {int(covered.sum())} texels read from the nearest point of the raw surface, {int(covered.sum() - painted.sum())} unpainted there and filled from their neighbours; bake device {device}')
+    surface = bpy.data.materials.new(name)
+    surface.use_nodes = True
+    tree = surface.node_tree
+    shader = tree.nodes['Principled BSDF']
+    low.data.materials.clear()
+    low.data.materials.append(surface)
+    sources = [figure] + ([slab] if slab else [])
+    nodes, files = {}, {}
+    for kind, channel, space, form in (('EMIT', 'colour', 'sRGB', 'JPEG'), ('EMIT', 'finish', 'Non-Color', 'PNG'), ('NORMAL', 'normal', 'Non-Color', 'PNG')):
+        tail = TAILS[channel]
+        image = bpy.data.images.new(name + tail, texture, texture, alpha=False)
+        image.colorspace_settings.name = space
+        node = tree.nodes.new('ShaderNodeTexImage')
+        node.image = image
+        tree.nodes.active = node
+        if channel == 'colour':
+            lay(image, colour_sheet, (0, 1, 2))
+        else:
+            for obj in sources:
+                obj.data.materials.clear()
+                obj.data.materials.append(carved(name, maps, obj is slab) if kind == 'NORMAL' else shaded(name))
+            activate(low, sources)
+            bpy.ops.object.bake(type=kind)
+            missed = patch_misses(image, FLAT_NORMAL if kind == 'NORMAL' else None, covered)
+            say(f'{name}{tail}: {texture}px, {missed} of {int(covered.sum())} surface texels the bake rays missed or struck from behind')
+        if channel == 'finish':
+            pixels = grid(image)
+            pixels[:, :, 0] = 1.0 - spec['ao_strength'] * (1.0 - np.clip(pixels[:, :, 0], 0.0, 1.0))
+            pixels[:, :, 1:3] = finish_sheet
+            pixels[:, :, 3] = 1.0
+            image.pixels.foreach_set(pixels.ravel())
+            image.update()
+        image.filepath_raw = os.path.join(folder, name + tail)
+        image.file_format = form
+        image.save(quality=COLOUR_QUALITY)
+        nodes[channel], files[channel] = node, name + tail
+    tree.links.new(nodes['colour'].outputs['Color'], shader.inputs['Base Color'])
+    split = tree.nodes.new('ShaderNodeSeparateColor')
+    tree.links.new(nodes['finish'].outputs['Color'], split.inputs['Color'])
+    tree.links.new(split.outputs['Green'], shader.inputs['Roughness'])
+    tree.links.new(split.outputs['Blue'], shader.inputs['Metallic'])
+    bump = tree.nodes.new('ShaderNodeNormalMap')
+    tree.links.new(nodes['normal'].outputs['Color'], bump.inputs['Color'])
+    tree.links.new(bump.outputs['Normal'], shader.inputs['Normal'])
+    return files, native
+
+
+def studio():
+    scene = bpy.context.scene
+    scene.cycles.samples = VIEW_SAMPLES
+    scene.render.resolution_x, scene.render.resolution_y = VIEW_SIDE, VIEW_SIDE
+    scene.render.image_settings.file_format = 'JPEG'
+    scene.render.image_settings.quality = 90
+    world = bpy.data.worlds.new('studio')
+    world.use_nodes = True
+    world.node_tree.nodes['Background'].inputs[0].default_value = (0.62, 0.66, 0.72, 1.0)
+    scene.world = world
+    sun = bpy.data.objects.new('sun', bpy.data.lights.new('sun', 'SUN'))
+    sun.data.energy, sun.data.angle = 3.5, math.radians(6)
+    sun.rotation_euler = (math.radians(48), 0.0, math.radians(-38))
+    scene.collection.objects.link(sun)
+    camera = bpy.data.objects.new('camera', bpy.data.cameras.new('camera'))
+    scene.collection.objects.link(camera)
+    scene.camera = camera
+    return camera
+
+
+def floor(reach):
+    mesh = bpy.data.meshes.new('floor')
+    side = 40 * reach
+    mesh.from_pydata([(-side, -side, 0.0), (side, -side, 0.0), (side, side, 0.0), (-side, side, 0.0)], [], [(0, 1, 2, 3)])
+    material = bpy.data.materials.new('floor')
+    material.use_nodes = True
+    shader = material.node_tree.nodes['Principled BSDF']
+    shader.inputs['Base Color'].default_value, shader.inputs['Roughness'].default_value = (0.42, 0.43, 0.45, 1.0), 0.95
+    mesh.materials.append(material)
+    obj = bpy.data.objects.new('floor', mesh)
+    bpy.context.scene.collection.objects.link(obj)
+    return obj
+
+
+def portraits(camera, low, hidden, least, most, folder, name):
+    scene = bpy.context.scene
+    for obj in hidden:
+        obj.hide_render = True
+    low.hide_render = False
+    least, most = Vector(least), Vector(most)
+    centre, reach = (least + most) / 2, (most - least).length / 2
+    floor(reach)
+    distance = reach / math.sin(math.atan(18.0 / VIEW_LENS)) * VIEW_FIT
+    camera.data.clip_start, camera.data.clip_end = distance * 0.05, distance * 40
+    made = []
+    for view, turn, rise, zoom, aim in VIEWS:
+        yaw, pitch = math.radians(turn), math.radians(rise)
+        camera.data.lens = VIEW_LENS * zoom
+        camera.location = centre + distance * Vector((math.sin(yaw) * math.cos(pitch), -math.cos(yaw) * math.cos(pitch), math.sin(pitch)))
+        target = Vector((centre.x, centre.y, least.z + aim * (most.z - least.z)))
+        camera.rotation_euler = (target - camera.location).to_track_quat('-Z', 'Y').to_euler()
+        scene.render.filepath = os.path.join(folder, f'{name}_{view}.jpg')
+        bpy.ops.render.render(write_still=True)
+        made.append(f'{name}_{view}.jpg')
+    return made
+
+
+def creased(obj):
+    obj.data.polygons.foreach_set('use_smooth', [True] * len(obj.data.polygons))
+    bm = bmesh.new()
+    bm.from_mesh(obj.data)
+    for edge in bm.edges:
+        edge.smooth = len(edge.link_faces) == 2 and edge.calc_face_angle() < CREASE
+    bm.to_mesh(obj.data)
+    bm.free()
+
+
+def joined(figure, slab, name):
+    if slab:
+        activate(figure, [slab])
+        bpy.ops.object.join()
+        figure = bpy.context.view_layer.objects.active
+    figure.name = name
+    creased(figure)
+    return figure
+
+
+def bounds(mesh):
+    points = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
+    mesh.vertices.foreach_get('co', points)
+    points = points.reshape(-1, 3)
+    return points.min(axis=0), points.max(axis=0), int((points[:, 2] < points[:, 2].min() + CONTACT * np.ptp(points[:, 2])).sum())
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--spec', required=True)
+    with open(parser.parse_args(sys.argv[sys.argv.index('--') + 1:]).spec) as handle:
+        spec = json.load(handle)
+    name, out = spec['name'], spec['out']
+    os.makedirs(out, exist_ok=True)
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    high = bring_in(spec['raw'], spec['yaw'])
+    maps = native_maps(high)
+    raw = audit(high.data)
+    shape = mend(high.data, spec)
+    mended = audit(high.data)
+    warnings = []
+    size = shape['size']
+    if min(size) < FLAT_CARD and sorted(size)[1] > FLAT_CARD_SPREAD:
+        raise SystemExit(f'the shape is a flat card ({[round(s, 3) for s in size]}); the subject was probably not separated from its backdrop')
+    say(f'levelled by {shape["tilt"]} degrees, base {"cut at " + format(shape["baseCut"], ".3f") if shape["baseCut"] > 0 else "kept, soles trimmed flat"}, plinth {spec["plinth"]}')
+    slab = low_slab = None
+    seat = [0.0, 0.0, 0.0]
+    budget = spec['tris']
+    if spec['plinth'] != 'none':
+        slab, seat = plinth_mesh(f'{name}_plinth', spec['plinth'], shape['footprint'], spec['plinth_height'])
+        low_slab, _ = plinth_mesh(f'{name}_seat', spec['plinth'], shape['footprint'], spec['plinth_height'])
+        budget -= triangle_count(low_slab.data)
+    focus = spec['focus'] * size[2] if spec['protect'] == 'top' else NO_ZONE
+    sound = SOUND_SHARE * mended['volume'] if mended['volume'] > 0 and not mended['nonManifoldEdges'] else 1e-7
+    figure, voxel = closed_low(high, budget, sound, spec['protect'], focus, spec['protect_strength'])
+    if not low_slab:
+        settle(figure)
+    low = joined(figure, low_slab, name)
+    unwrap(low, spec['texture'], focus, spec['zoom'] if spec['protect'] == 'top' else 1.0)
+    files, native = bake(high, slab, low, maps, spec, out, name)
+    scale = spec['size']
+    for obj in (low, high) + ((slab,) if slab else ()):
+        obj.data.transform(Matrix.Scale(scale, 4))
+        obj.data.update()
+    report = audit(low.data)
+    least, most, contact = bounds(low.data)
+    problems = []
+    if report['nonManifoldEdges']:
+        problems.append(f"{report['nonManifoldEdges']} non-manifold edges")
+    if report['insideOutSolids']:
+        problems.append(f"{report['insideOutSolids']} inside-out solids")
+    if abs(least[2]) > 1e-6:
+        problems.append(f'lowest point at z = {least[2]:.6f}, not 0')
+    if report['triangles'] > spec['tris']:
+        problems.append(f"{report['triangles']} triangles exceed the budget of {spec['tris']}")
+    if report['foldedFaces']:
+        warnings.append(f"{report['foldedFaces']} folded faces")
+    if report['solids'] > (2 if slab else 1):
+        warnings.append(f"{report['solids']} separate closed solids")
+    activate(low)
+    bpy.ops.export_scene.gltf(filepath=os.path.join(out, f'{name}.glb'), export_format='GLB', use_selection=True, export_yup=True, export_normals=True, export_texcoords=True, export_materials='EXPORT', export_image_format='AUTO', export_jpeg_quality=COLOUR_QUALITY)
+    views = []
+    if spec.get('views'):
+        os.makedirs(spec['views'], exist_ok=True)
+        views = portraits(studio(), low, [high] + ([slab] if slab else []), least, most, spec['views'], name)
+    card = {
+        'name': name, 'source': spec['source'], 'passed': not problems, 'problems': problems, 'warnings': warnings,
+        'triangles': report['triangles'], 'triangleBudget': spec['tris'], 'vertices': report['vertices'], 'solids': report['solids'],
+        'nonManifoldEdges': report['nonManifoldEdges'], 'insideOutSolids': report['insideOutSolids'], 'volume': report['volume'], 'foldedFaces': report['foldedFaces'],
+        'bounds': {'min': [round(float(v), 6) for v in least], 'max': [round(float(v), 6) for v in most]},
+        'size': [round(float(v), 6) for v in most - least], 'zMin': round(float(least[2]), 6), 'contactVertices': contact,
+        'material': spec['material'], 'plinth': spec['plinth'], 'plinthSize': [round(s * scale, 5) for s in seat], 'textureSize': spec['texture'], 'textures': files,
+        'tilt': shape['tilt'], 'baseCut': shape['baseCut'], 'lowFrom': f'shell {voxel:.4f}' if voxel else 'raw', 'crease': round(math.degrees(CREASE), 1),
+        'native': {k: round(v, 3) for k, v in native.items()}, 'raw': {**raw, 'keptSolids': shape['solids']}, 'mended': mended,
+        'views': views, 'blender': bpy.app.version_string, 'settings': {k: spec[k] for k in ('tris', 'material', 'plinth', 'plinth_height', 'base', 'level', 'align', 'yaw', 'size', 'protect', 'protect_strength', 'texture', 'ao_strength', 'look')},
+    }
+    with open(os.path.join(out, f'{name}.json'), 'w') as handle:
+        json.dump(card, handle, indent=1)
+    say(f"{name}: {report['triangles']} triangles, {report['solids']} solid(s), {report['nonManifoldEdges']} open edges, {report['insideOutSolids']} inside out, size {card['size']}, z_min {card['zMin']}, low mesh from {card['lowFrom']}")
+    if problems:
+        raise SystemExit('quality gate failed: ' + '; '.join(problems))
+
+
+if __name__ == '__main__':
+    main()
