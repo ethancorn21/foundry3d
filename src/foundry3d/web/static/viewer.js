@@ -17,6 +17,9 @@ export class Viewer {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.localClippingEnabled = true;
+    this.clock = new THREE.Clock();
+    this.tickers = new Set();
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(32, 1, 0.01, 1000);
     this.camera.position.set(2.4, 1.4, 3.2);
@@ -36,6 +39,7 @@ export class Viewer {
     this.box = null;
     this.model = null;
     this.wire = false;
+    this.bounded = false;
     this.loader = new GLTFLoader();
     this.ready = false;
     this.failure = null;
@@ -54,6 +58,8 @@ export class Viewer {
   }
 
   frame() {
+    const delta = Math.min(this.clock.getDelta(), 0.25);
+    for (const tick of [...this.tickers]) tick(delta);
     this.controls.update();
     this.renderer.render(this.scene, this.camera);
   }
@@ -74,7 +80,10 @@ export class Viewer {
 
   setGrid(on) { this.grid.visible = on; }
 
-  setBounds(on) { if (this.box) this.box.visible = on; }
+  setBounds(on) {
+    this.bounded = on;
+    if (this.box) this.box.visible = on;
+  }
 
   setWireframe(on) {
     this.wire = on;
@@ -99,43 +108,69 @@ export class Viewer {
     this.model = this.box = null;
   }
 
+  ground(reach) {
+    const step = 10 ** Math.floor(Math.log10(reach));
+    const shown = this.grid.visible;
+    this.scene.remove(this.grid);
+    this.grid.geometry.dispose();
+    this.grid.material.dispose();
+    this.grid = new THREE.GridHelper(step * 40, 40, 0x4a505c, 0x2a2f37);
+    this.grid.material.transparent = true;
+    this.grid.material.opacity = 0.75;
+    this.grid.visible = shown;
+    this.scene.add(this.grid);
+    this.reach = reach;
+    this.setLighting(this.lighting);
+  }
+
+  frameOn(centre, reach, keep = 0) {
+    const distance = reach / Math.sin(THREE.MathUtils.degToRad(this.camera.fov / 2)) * 1.15;
+    const toward = keep ? this.camera.position.clone().sub(this.controls.target).normalize() : new THREE.Vector3(0.55, 0.32, 0.77).normalize();
+    this.controls.target.copy(centre);
+    this.camera.position.copy(centre).add(toward.multiplyScalar(distance));
+    this.camera.near = distance / 100;
+    this.camera.far = distance * 100;
+    this.camera.updateProjectionMatrix();
+    this.ground(reach);
+  }
+
+  rescale(anchor, factor) {
+    this.camera.position.multiplyScalar(factor).add(anchor);
+    this.controls.target.multiplyScalar(factor).add(anchor);
+    this.camera.near *= factor;
+    this.camera.far *= factor;
+    this.camera.updateProjectionMatrix();
+    this.controls.update();
+    this.ground((this.reach || 1) * factor);
+  }
+
+  adopt(model, frame = false) {
+    this.clear();
+    this.model = model;
+    this.scene.add(model);
+    const bounds = new THREE.Box3().setFromObject(model);
+    const size = bounds.getSize(new THREE.Vector3());
+    const reach = Math.max(size.length() / 2, 1e-4);
+    this.box = new THREE.Box3Helper(bounds, 0xe8a04c);
+    this.box.visible = this.bounded;
+    this.scene.add(this.box);
+    if (frame) this.frameOn(bounds.getCenter(new THREE.Vector3()), reach);
+    else this.ground(reach);
+    this.setWireframe(this.wire);
+    let triangles = 0;
+    model.traverse((node) => {
+      if (node.isMesh) triangles += (node.geometry.index ? node.geometry.index.count : node.geometry.attributes.position.count) / 3;
+    });
+    this.ready = true;
+    return { triangles, size: size.toArray(), min: bounds.min.toArray(), max: bounds.max.toArray() };
+  }
+
   async load(url) {
     this.ready = false;
     this.failure = null;
     try {
       const gltf = await this.loader.loadAsync(url);
-      this.clear();
-      this.model = gltf.scene;
-      this.scene.add(this.model);
-      const bounds = new THREE.Box3().setFromObject(this.model);
-      const size = bounds.getSize(new THREE.Vector3());
-      const centre = bounds.getCenter(new THREE.Vector3());
-      const reach = Math.max(size.length() / 2, 1e-4);
-      this.box = new THREE.Box3Helper(bounds, 0xe8a04c);
-      this.box.visible = false;
-      this.scene.add(this.box);
-      const step = 10 ** Math.floor(Math.log10(reach));
-      this.scene.remove(this.grid);
-      this.grid.geometry.dispose();
-      this.grid = new THREE.GridHelper(step * 40, 40, 0x4a505c, 0x2a2f37);
-      this.grid.material.transparent = true;
-      this.grid.material.opacity = 0.75;
-      this.scene.add(this.grid);
-      const distance = reach / Math.sin(THREE.MathUtils.degToRad(this.camera.fov / 2)) * 1.15;
-      this.controls.target.copy(centre);
-      this.camera.position.copy(centre).add(new THREE.Vector3(0.55, 0.32, 0.77).normalize().multiplyScalar(distance));
-      this.camera.near = distance / 100;
-      this.camera.far = distance * 100;
-      this.camera.updateProjectionMatrix();
-      this.reach = reach;
-      this.setLighting(this.lighting);
-      this.setWireframe(this.wire);
-      let triangles = 0;
-      this.model.traverse((node) => {
-        if (node.isMesh) triangles += (node.geometry.index ? node.geometry.index.count : node.geometry.attributes.position.count) / 3;
-      });
-      this.ready = true;
-      return { triangles, size: size.toArray(), min: bounds.min.toArray(), max: bounds.max.toArray() };
+      return this.adopt(gltf.scene, true);
     } catch (problem) {
       this.failure = String(problem?.message || problem);
       throw problem;

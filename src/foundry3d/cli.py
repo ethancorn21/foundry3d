@@ -136,7 +136,7 @@ def stage_printer(quiet: bool):
     last = {}
 
     def show(event):
-        if quiet or event['status'] == 'running' and (event.get('progress') is not None or last.get(event['stage']) == 'running'):
+        if quiet or event['status'] == 'preview' or event['status'] == 'running' and (event.get('progress') is not None or last.get(event['stage']) == 'running'):
             return
         last[event['stage']] = event['status']
         took = f" {event['seconds']:.1f}s" if event.get('seconds') and event['status'] == 'done' else ''

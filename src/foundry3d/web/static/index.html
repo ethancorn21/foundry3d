@@ -92,12 +92,18 @@
         <span>Generate one on the left or pick one from the history.</span>
       </div>
       <div class="overlay" id="overlay" hidden></div>
+      <div class="badge-stage" id="stage-badge" role="status" hidden>
+        <b id="stage-count"></b><span id="stage-name"></span>
+        <i class="ticks" id="stage-ticks"></i>
+        <small id="stage-note"></small>
+      </div>
       <div class="tools">
         <button type="button" id="tool-spin" aria-pressed="true" title="Turntable">Turntable</button>
         <button type="button" id="tool-wire" aria-pressed="false" title="Wireframe">Wireframe</button>
         <button type="button" id="tool-grid" aria-pressed="true" title="Ground grid">Grid</button>
         <button type="button" id="tool-box" aria-pressed="false" title="Bounding box and quality overlay">Bounds + QA</button>
         <select id="tool-light" title="Lighting"></select>
+        <button type="button" id="tool-replay" title="Watch this asset materialize again from its saved build stages" hidden>Replay build</button>
         <a class="download" id="download" hidden>Download .glb</a>
       </div>
     </div>

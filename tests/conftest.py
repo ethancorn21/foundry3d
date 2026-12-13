@@ -1,6 +1,9 @@
+import base64
+import hashlib
 import io
 import json
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -60,6 +63,47 @@ def build_glb(path, faces=CUBE_FACES, corners=CUBE_CORNERS, lift=0.0, textured=T
     document['buffers'] = [{'byteLength': len(binary)}]
     write_glb(path, document, binary)
     return Path(path)
+
+
+def build_depth_glb(path, side=24, backdrop=4):
+    rows, columns = np.mgrid[:side, :side]
+    spots = np.stack([columns / (side - 1), rows / (side - 1)], axis=-1).reshape(-1, 2).astype(np.float32)
+    depth = -3.0 - 0.4 * np.cos((spots[:, 0] - 0.5) * 3.0)
+    points = np.stack([(spots[:, 0] - 0.5) * 1.2 + 0.3, (0.5 - spots[:, 1]) * 2.0, depth], axis=-1).astype(np.float32)
+    texture = np.zeros((side, side, 3), dtype=np.uint8)
+    texture[:, backdrop:] = (200, 120, 60)
+    out = io.BytesIO()
+    Image.fromarray(texture).save(out, 'PNG')
+    picture = out.getvalue() + b'\x00' * (-len(out.getvalue()) % 4)
+    index = np.arange(len(points) // 3 * 3, dtype=np.uint32)
+    chunks = [points.tobytes(), spots.tobytes(), index.tobytes(), picture]
+    views, offset = [], 0
+    for chunk in chunks:
+        views.append({'buffer': 0, 'byteOffset': offset, 'byteLength': len(chunk)})
+        offset += len(chunk)
+    document = {
+        'asset': {'version': '2.0'}, 'scene': 0, 'scenes': [{'nodes': [0]}], 'nodes': [{'mesh': 0}],
+        'meshes': [{'primitives': [{'attributes': {'POSITION': 0, 'TEXCOORD_0': 1}, 'indices': 2, 'material': 0}]}],
+        'accessors': [
+            {'bufferView': 0, 'componentType': 5126, 'count': len(points), 'type': 'VEC3', 'min': points.min(axis=0).tolist(), 'max': points.max(axis=0).tolist()},
+            {'bufferView': 1, 'componentType': 5126, 'count': len(points), 'type': 'VEC2'},
+            {'bufferView': 2, 'componentType': 5125, 'count': int(index.size), 'type': 'SCALAR'},
+        ],
+        'materials': [{'pbrMetallicRoughness': {'baseColorTexture': {'index': 0}}}], 'textures': [{'source': 0}], 'images': [{'mimeType': 'image/png', 'bufferView': 3}],
+        'bufferViews': views, 'buffers': [{'byteLength': offset}],
+    }
+    write_glb(path, document, b''.join(chunks))
+    return Path(path)
+
+
+VOXEL_CELLS = [[x, y, z] for y in range(2, 9) for x in range(3, 6) for z in range(4, 6)]
+OUTPUT_CLASSES = {'SaveGLB': ('3d', '.glb'), 'SaveImage': ('images', '.png'), 'Foundry3DSaveVoxels': ('voxels', '.json')}
+
+
+def socket_frame(payload: dict) -> bytes:
+    body = json.dumps(payload).encode()
+    head = bytes([0x81, len(body)]) if len(body) < 126 else bytes([0x81, 126]) + len(body).to_bytes(2, 'big')
+    return head + body
 
 
 @pytest.fixture
@@ -123,7 +167,11 @@ class FakeComfy:
         self.object_info = json.loads((FIXTURES / 'object_info.json').read_text())
         self.prompts, self.uploads, self.history = [], {}, {}
         self.glb = build_glb(tmp_path / 'raw_source.glb').read_bytes()
+        self.depth = build_depth_glb(tmp_path / 'depth_source.glb').read_bytes()
+        self.voxels = json.dumps({'resolution': [32, 32, 32], 'cells': VOXEL_CELLS}).encode()
         self.problems = []
+        self.missing, self.listeners, self.early, self.viewed = set(), {}, [], []
+        self.hold = 0.0
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -138,9 +186,26 @@ class FakeComfy:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def upgrade(self, client):
+                accept = base64.b64encode(hashlib.sha1((self.headers['Sec-WebSocket-Key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+                self.wfile.write(f'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n'.encode())
+                self.wfile.flush()
+                fake.listeners[client] = self.wfile
+                try:
+                    while self.rfile.read(1):
+                        pass
+                except OSError:
+                    pass
+                fake.listeners.pop(client, None)
+
             def do_GET(self):
                 parsed = urllib.parse.urlparse(self.path)
                 query = urllib.parse.parse_qs(parsed.query)
+                if parsed.path == '/ws' and fake.hold:
+                    return self.upgrade(query['clientId'][0])
+                if parsed.path.startswith('/object_info/'):
+                    name = urllib.parse.unquote(parsed.path.rsplit('/', 1)[1])
+                    return self.reply({name: fake.object_info[name]} if name in fake.object_info and name not in fake.missing else {})
                 if parsed.path == '/system_stats':
                     return self.reply({'system': {'comfyui_version': '0.43.1'}, 'devices': [{'name': 'cuda:0 Test GPU', 'type': 'cuda', 'vram_total': 24 * 2 ** 30, 'vram_free': 23 * 2 ** 30}]})
                 if parsed.path == '/object_info':
@@ -153,8 +218,11 @@ class FakeComfy:
                     return self.reply({ident: fake.history[ident]} if ident in fake.history else {})
                 if parsed.path == '/view':
                     name = query['filename'][0]
+                    fake.viewed.append(name)
+                    if name.endswith('.json'):
+                        return self.reply(fake.voxels)
                     if name.endswith('.glb'):
-                        return self.reply(fake.glb, 'model/gltf-binary')
+                        return self.reply(fake.depth if '_points' in name else fake.glb, 'model/gltf-binary')
                     out = io.BytesIO()
                     if 'matte' in name:
                         Image.fromarray((disc(256) * 255).astype(np.uint8)).save(out, 'PNG')
@@ -174,10 +242,27 @@ class FakeComfy:
                     fake.prompts.append(graph)
                     fake.problems += validate_graph(graph, fake.object_info)
                     ident = f'prompt-{len(fake.prompts)}'
-                    save = next(node for node in graph.values() if node['class_type'] in ('SaveGLB', 'SaveImage'))
-                    suffix = '.glb' if save['class_type'] == 'SaveGLB' else '.png'
-                    stem = save['inputs']['filename_prefix'].split('/')[-1]
-                    fake.history[ident] = {'status': {'status_str': 'success', 'completed': True}, 'outputs': {'save': {'3d' if suffix == '.glb' else 'images': [{'filename': f'{stem}_00001_{suffix}', 'subfolder': 'foundry3d', 'type': 'output'}]}}}
+                    outputs = {}
+                    for name, node in graph.items():
+                        if node['class_type'] in OUTPUT_CLASSES:
+                            group, suffix = OUTPUT_CLASSES[node['class_type']]
+                            stem = node['inputs']['filename_prefix'].split('/')[-1]
+                            outputs[name] = {group: [{'filename': f'{stem}_00001_{suffix}', 'subfolder': 'foundry3d', 'type': 'output'}]}
+                    entry = {'status': {'status_str': 'success', 'completed': True}, 'outputs': outputs}
+                    listener = fake.listeners.get(json.loads(body).get('client_id'))
+                    if not listener:
+                        fake.history[ident] = entry
+                        return self.reply({'prompt_id': ident})
+
+                    def stream():
+                        for name, output in outputs.items():
+                            listener.write(socket_frame({'type': 'executed', 'data': {'node': name, 'output': output, 'prompt_id': ident}}))
+                            listener.flush()
+                        time.sleep(fake.hold)
+                        fake.early += list(fake.viewed)
+                        fake.history[ident] = entry
+
+                    threading.Thread(target=stream, daemon=True).start()
                     return self.reply({'prompt_id': ident})
                 self.send_error(404)
 

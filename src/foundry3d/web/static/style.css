@@ -208,6 +208,33 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .overlay .bad { color: var(--fail); }
 .overlay .good { color: var(--pass); }
 
+.badge-stage {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: grid;
+  grid-template-columns: auto auto;
+  gap: 2px 8px;
+  align-items: baseline;
+  justify-items: end;
+  background: #0e1013e0;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--line));
+  border-radius: 8px;
+  padding: 8px 12px;
+  font: 700 12px var(--font);
+  letter-spacing: 0.08em;
+  pointer-events: none;
+}
+.badge-stage b { color: var(--accent); font-family: var(--mono); font-weight: 700; }
+.badge-stage span { color: var(--ink); }
+.badge-stage span::before { content: "· "; color: var(--ink-faint); }
+.badge-stage .ticks { grid-column: 1 / -1; display: flex; gap: 4px; justify-self: stretch; margin-top: 4px; }
+.badge-stage .ticks u { flex: 1; height: 3px; border-radius: 2px; background: var(--raised); text-decoration: none; }
+.badge-stage .ticks u.lit { background: var(--accent); }
+.badge-stage .ticks u.now { background: var(--ink); }
+.badge-stage small { grid-column: 1 / -1; font: 500 11px var(--mono); letter-spacing: 0; color: var(--ink-faint); min-height: 1.3em; }
+.badge-stage.settled { border-color: var(--line); }
+
 .tools { position: absolute; left: 12px; right: 12px; bottom: 12px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .tools button, .tools select, .download {
   background: #0e1013d9;
@@ -222,6 +249,8 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
   text-decoration: none;
 }
 .tools button[aria-pressed="true"] { color: var(--ink); border-color: var(--accent); }
+.tools button:disabled { opacity: 0.45; cursor: default; }
+#tool-replay { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 55%, var(--line)); font-weight: 650; }
 .download { margin-left: auto; background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 700; }
 
 .gallery { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; }

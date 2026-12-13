@@ -1,4 +1,5 @@
 import { Viewer, LIGHTING } from '/static/viewer.js';
+import { Materializer } from '/static/materialize.js';
 
 const $ = (id) => document.getElementById(id);
 const memory = (() => {
@@ -14,8 +15,10 @@ const memory = (() => {
 
 const SWATCHES = { native: 'conic-gradient(#c96f4a, #d9b25f, #6f9c6a, #5d7fb5, #c96f4a)' };
 const MARKS = { done: '✓', cached: '✓', failed: '×', skipped: '–' };
-const state = { source: 'prompt', material: 'native', plinth: 'none', upload: null, job: null, current: null, timer: null, assets: [], stages: [] };
-const status = { viewer: 'idle', errors: [] };
+const FINISHED = ['done', 'failed'];
+const REPLAY_DWELL = 0.9;
+const state = { source: 'prompt', material: 'native', plinth: 'none', upload: null, job: null, current: null, timer: null, assets: [], stages: [], asset: null, fed: 0, watching: false, building: false };
+const status = { viewer: 'idle', errors: [], warnings: [], build: 'idle', stage: null, stages: [] };
 window.foundry3d = status;
 window.addEventListener('error', (event) => status.errors.push(String(event.message)));
 window.addEventListener('unhandledrejection', (event) => status.errors.push(String(event.reason?.message || event.reason)));
@@ -26,6 +29,138 @@ try {
 } catch (problem) {
   status.viewer = 'unavailable';
   $('empty').innerHTML = '<strong>3D view unavailable</strong><span>This browser could not start WebGL. Downloads and the contact sheet still work.</span>';
+}
+
+function badge(entry, note = '') {
+  $('stage-badge').hidden = !entry;
+  if (!entry) return;
+  $('stage-count').textContent = `STAGE ${entry.index + 1}/${state.stages.length}`;
+  $('stage-name').textContent = entry.label.toUpperCase();
+  $('stage-note').textContent = note;
+  $('stage-badge').classList.toggle('settled', Boolean(entry.settled && entry.kind === 'final'));
+  $('stage-ticks').replaceChildren(...state.stages.map((_, index) => element('u', { className: index < entry.index || (index === entry.index && entry.settled) ? 'lit' : index === entry.index ? 'now' : '' })));
+}
+
+function staged(entry) {
+  if (entry.problem) {
+    status.warnings.push(`${entry.kind}: ${entry.problem}`);
+    return;
+  }
+  status.stage = { kind: entry.kind, index: entry.index, label: entry.label, settled: entry.settled };
+  if (entry.settled) status.stages.push(entry.kind);
+  badge(entry, status.build === 'replay' ? 'replaying saved build' : $('stage-note').textContent);
+}
+
+const materializer = viewer ? new Materializer(viewer, staged) : null;
+
+function settle(asset, measured) {
+  $('empty').hidden = true;
+  overlay(asset, measured);
+  status.viewer = 'ready';
+  status.asset = asset.name;
+  status.triangles = measured.triangles;
+}
+
+function running(job) {
+  const index = job.stages.findIndex((stage) => stage.status === 'running');
+  return index < 0 ? null : { ...job.stages[index], index };
+}
+
+function feed(job) {
+  if (!materializer || !state.watching) return;
+  const now = running(job);
+  if (!state.building && (job.previews.length || now)) {
+    state.building = true;
+    status.build = 'live';
+    status.stages = [];
+    status.viewer = 'building';
+    materializer.begin();
+    $('empty').hidden = true;
+    $('tool-replay').disabled = true;
+    $('download').hidden = true;
+    $('overlay').replaceChildren();
+  }
+  if (!state.building) return;
+  for (const entry of job.previews.slice(state.fed)) materializer.step(entry);
+  state.fed = job.previews.length;
+  const note = now ? `now: ${now.title} · ${now.model}${now.progress != null ? ` ${Math.round(now.progress * 100)}%` : ''}` : '';
+  if (status.stage && state.fed) $('stage-note').textContent = note;
+  else if (now) badge({ kind: now.key, index: now.index, label: now.title, settled: false }, `${now.model}${now.progress != null ? ` ${Math.round(now.progress * 100)}%` : ''}`);
+}
+
+function watch(job) {
+  state.job = job.id;
+  state.fed = 0;
+  state.watching = true;
+  state.building = false;
+  status.stage = null;
+  $('go').disabled = true;
+  $('go').textContent = 'Working…';
+  onJob(job);
+  if (FINISHED.includes(job.status)) return;
+  if (!window.EventSource) {
+    state.timer = window.setTimeout(poll, 1000);
+    return;
+  }
+  const source = new EventSource(`/api/jobs/${job.id}/events`);
+  source.onmessage = (event) => {
+    const heard = JSON.parse(event.data);
+    if (FINISHED.includes(heard.status)) source.close();
+    onJob(heard);
+  };
+  source.onerror = () => {
+    source.close();
+    if (state.job === job.id) state.timer = window.setTimeout(poll, 1000);
+  };
+}
+
+function onJob(job) {
+  if (state.job !== job.id) return;
+  renderJob(job);
+  feed(job);
+  if (FINISHED.includes(job.status)) finish(job).catch((problem) => status.errors.push(String(problem.message || problem)));
+}
+
+async function finish(job) {
+  state.job = null;
+  $('go').disabled = false;
+  $('go').textContent = 'Generate asset';
+  const built = state.building;
+  state.building = state.watching = false;
+  await refreshHistory();
+  if (built) await materializer.idle();
+  $('tool-replay').disabled = false;
+  status.build = 'idle';
+  const measured = built && !materializer.active ? materializer.measured : null;
+  $('stage-note').textContent = '';
+  if (job.asset) return show(job.asset.name, measured);
+  if (built) materializer.cancel();
+  badge(null);
+  if (state.current) {
+    await show(state.current);
+    renderJob(job);
+    return;
+  }
+  status.viewer = 'empty';
+  $('empty').hidden = false;
+}
+
+async function replay() {
+  const asset = state.asset;
+  if (!materializer || !asset?.build?.length || state.building) return;
+  status.build = 'replay';
+  status.stages = [];
+  status.viewer = 'building';
+  const session = materializer.begin();
+  $('tool-replay').disabled = true;
+  for (const entry of asset.build) materializer.step(entry, entry.kind === 'final' ? 0 : REPLAY_DWELL);
+  await materializer.idle();
+  if (materializer.session !== session) return;
+  $('tool-replay').disabled = false;
+  status.build = 'idle';
+  $('stage-note').textContent = '';
+  if (materializer.measured && !materializer.active) settle(asset, materializer.measured);
+  else await show(asset.name);
 }
 
 async function api(path, body) {
@@ -128,18 +263,12 @@ function renderPipeline(asset) {
 }
 
 async function poll() {
-  if (!state.job) return;
+  const ident = state.job;
+  if (!ident) return;
   try {
-    const job = await api(`/api/jobs/${state.job}`);
-    renderJob(job);
-    if (job.status === 'done' || job.status === 'failed') {
-      state.job = null;
-      $('go').disabled = false;
-      $('go').textContent = 'Generate asset';
-      await refreshHistory();
-      if (job.asset) await show(job.asset.name);
-      return;
-    }
+    const job = await api(`/api/jobs/${ident}`);
+    onJob(job);
+    if (FINISHED.includes(job.status)) return;
   } catch (problem) {
     $('form-note').textContent = String(problem.message);
   }
@@ -167,8 +296,17 @@ function overlay(asset, measured) {
   );
 }
 
-async function show(name) {
+async function show(name, adopted = null) {
   const asset = await api(`/api/assets/${encodeURIComponent(name)}`);
+  if (!adopted && materializer) {
+    materializer.cancel();
+    state.watching = state.building = false;
+    status.build = 'idle';
+    $('tool-replay').disabled = false;
+    badge(null);
+  }
+  state.asset = asset;
+  $('tool-replay').hidden = !(materializer && asset.build?.length > 1);
   state.current = asset.name;
   memory.setItem('foundry3d.current', asset.name);
   for (const card of $('history').children) card.setAttribute('aria-current', String(card.dataset.name === asset.name));
@@ -186,14 +324,10 @@ async function show(name) {
   overlay(asset, null);
   renderPipeline(asset);
   if (!viewer) return;
+  if (adopted) return settle(asset, adopted);
   status.viewer = 'loading';
   try {
-    const measured = await viewer.load(asset.glb);
-    $('empty').hidden = true;
-    overlay(asset, measured);
-    status.viewer = 'ready';
-    status.asset = asset.name;
-    status.triangles = measured.triangles;
+    settle(asset, await viewer.load(asset.glb));
   } catch (problem) {
     status.viewer = 'failed';
     status.errors.push(String(problem.message || problem));
@@ -253,9 +387,7 @@ async function submit(event) {
       image: state.source === 'image' ? state.upload : null,
       options: { material: state.material, plinth: state.plinth, tris: Number($('tris').value), texture_res: Number($('texture').value), seed: Number($('seed').value), size: Number($('size').value) },
     });
-    state.job = job.id;
-    renderJob(job);
-    poll();
+    watch(job);
   } catch (problem) {
     $('form-note').textContent = String(problem.message);
     $('go').disabled = false;
@@ -296,12 +428,7 @@ async function start() {
   });
   const jobs = await api('/api/jobs');
   const live = jobs.jobs.find((job) => job.status === 'running' || job.status === 'queued');
-  if (live) {
-    state.job = live.id;
-    $('go').disabled = true;
-    $('go').textContent = 'Working…';
-    poll();
-  }
+  if (live) watch(live);
 }
 
 $('tab-prompt').addEventListener('click', () => setSource('prompt'));
@@ -321,6 +448,7 @@ toggle('tool-spin', (on) => viewer?.setSpin(on));
 toggle('tool-wire', (on) => viewer?.setWireframe(on));
 toggle('tool-grid', (on) => viewer?.setGrid(on));
 toggle('tool-box', (on) => { viewer?.setBounds(on); $('overlay').hidden = !on; });
+$('tool-replay').addEventListener('click', () => replay().catch((problem) => status.errors.push(String(problem.message || problem))));
 $('tool-light').addEventListener('change', () => viewer?.setLighting($('tool-light').value));
 
 start().catch((problem) => {

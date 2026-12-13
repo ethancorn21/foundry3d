@@ -108,7 +108,7 @@ class McpServer:
         seen = {'count': 0}
 
         def report(event):
-            if event['status'] == 'running' and event.get('progress') is not None:
+            if event['status'] == 'preview' or event['status'] == 'running' and event.get('progress') is not None:
                 return
             seen['count'] += 1
             self.send({'jsonrpc': '2.0', 'method': 'notifications/progress', 'params': {'progressToken': token, 'progress': event['index'] + (0 if event['status'] == 'running' else 1), 'total': 8, 'message': f"{event['stage']}: {event['status']}"}})

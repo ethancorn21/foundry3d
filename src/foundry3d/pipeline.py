@@ -15,6 +15,7 @@ from .finish_mesh import FinishSettings, finish_mesh
 from .graphs import NODE_STAGES, STAGE_KEYS, STAGES, ShapeSettings
 from .image_to_3d import image_to_3d
 from .inspect_glb import inspect_glb
+from .previews import BUILD_FILE, BUILD_FOLDER, BUILD_KINDS, BUILD_STAGE, alpha_box
 from .prompt_to_image import DEFAULT_NEGATIVE, prompt_to_image
 
 MANIFEST = 'asset.json'
@@ -84,6 +85,7 @@ class AssetResult:
     request_key: str
     cached: bool = False
     created: float = field(default_factory=time.time)
+    build: list = field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -97,6 +99,7 @@ class AssetResult:
             'textures': {k: str(v) for k, v in self.textures.items()}, 'views': {k: str(v) for k, v in self.views.items()},
             'qa_report': self.qa_report, 'timings': self.timings, 'prompt': self.prompt, 'settings': self.settings,
             'request_key': self.request_key, 'cached': self.cached, 'created': self.created,
+            'build': [{**step, 'path': str(step['path'])} for step in self.build],
         }
 
     @classmethod
@@ -109,6 +112,7 @@ class AssetResult:
             textures={k: here / v for k, v in saved.get('textures', {}).items()}, views={k: here / v for k, v in saved.get('views', {}).items()},
             timings=saved.get('timings', {}), reference_image=local(saved.get('reference')), prompt=saved.get('prompt'), settings=saved.get('settings', {}),
             request_key=saved.get('request_key', ''), cached=True, created=saved.get('created', 0.0),
+            build=[{**{k: v for k, v in step.items() if k != 'file'}, 'path': here / step['file']} for step in saved.get('build', []) if step.get('kind') in BUILD_KINDS and (here / str(step.get('file'))).is_file()],
         )
 
     def write_manifest(self):
@@ -117,6 +121,7 @@ class AssetResult:
             'name': self.name, 'glb': relative(self.glb_path), 'sheet': relative(self.preview_sheet), 'reference': relative(self.reference_image),
             'textures': {k: relative(v) for k, v in self.textures.items()}, 'views': {k: relative(v) for k, v in self.views.items()},
             'qa_report': self.qa_report, 'timings': self.timings, 'prompt': self.prompt, 'settings': self.settings, 'request_key': self.request_key, 'created': self.created,
+            'build': [{**{k: v for k, v in step.items() if k != 'path'}, 'file': relative(step['path'])} for step in self.build],
         }
         (self.out_dir / MANIFEST).write_text(json.dumps(saved, indent=1))
 
@@ -171,6 +176,10 @@ class StageTracker:
         self.timings.setdefault(stage, 0.0)
         self.emit(stage, status, detail)
 
+    def preview(self, step):
+        stage = BUILD_STAGE[step['kind']]
+        self.on_event({**step, 'path': str(step['path']), 'stage': stage, 'index': STAGE_KEYS.index(stage), 'status': 'preview', 'detail': step['kind'], 'progress': None, 'seconds': None})
+
     def node(self, node, progress):
         stage = NODE_STAGES.get(node)
         if not stage:
@@ -179,6 +188,36 @@ class StageTracker:
             self.enter(stage, node)
         elif stage == self.current:
             self.emit(stage, 'running', node, round(progress, 3))
+
+
+class BuildRecord:
+    def __init__(self, folder: Path, tracker: StageTracker):
+        self.folder, self.tracker = Path(folder), tracker
+        self.steps = {}
+
+    def reset(self):
+        shutil.rmtree(self.folder / BUILD_FOLDER, ignore_errors=True)
+
+    def add(self, kind: str, source: Path):
+        step = {'kind': kind, 'path': Path(source)}
+        try:
+            if BUILD_FILE[kind]:
+                step['path'] = self.folder / BUILD_FOLDER / BUILD_FILE[kind]
+                step['path'].parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, step['path'])
+            if kind == 'cutout':
+                step['box'] = alpha_box(step['path'])
+        except (OSError, ValueError):
+            return
+        self.steps[kind] = step
+        self.tracker.preview(step)
+
+    def replay(self, steps: list):
+        for step in steps:
+            self.tracker.preview(step)
+
+    def ordered(self) -> list:
+        return [self.steps[kind] for kind in BUILD_KINDS if kind in self.steps]
 
 
 class Foundry:
@@ -230,16 +269,19 @@ class Foundry:
         folder = asset_folder(root, name, key, bool(options.name))
         name = folder.name
         tracker = StageTracker(on_event)
+        build = BuildRecord(folder, tracker)
         if not options.force and (folder / MANIFEST).is_file():
             try:
                 saved = AssetResult.from_manifest(folder)
                 if saved.request_key == key and saved.glb_path.is_file() and saved.passed:
                     for stage in STAGE_KEYS:
                         tracker.mark(stage, 'cached')
+                    build.replay(saved.build)
                     return saved
             except (ValueError, KeyError, OSError):
                 pass
         folder.mkdir(parents=True, exist_ok=True)
+        build.reset()
         try:
             if options.prompt:
                 tracker.enter('reference')
@@ -251,8 +293,9 @@ class Foundry:
                 source_image = Path(options.image)
             reference = folder / f'reference{source_image.suffix.lower() or ".png"}'
             shutil.copyfile(source_image, reference)
+            build.add('reference', reference)
             tracker.enter('cutout')
-            raw = image_to_3d(self.session.get, self.config.cache_dir, source_image, shape, options.force, tracker.node)
+            raw = image_to_3d(self.session.get, self.config.cache_dir, source_image, shape, options.force, tracker.node, build.add, self.on_log)
             if raw.cached:
                 tracker.current = None
                 for stage in STAGE_KEYS[1:7]:
@@ -264,13 +307,14 @@ class Foundry:
             tracker.enter('finish')
             done = finish_mesh(self.config, raw.path, name, folder, finish, raw.digest, reference, self.on_log)
             tracker.leave()
+            build.add('final', done.glb)
         except Exception as problem:
             tracker.leave('failed', str(problem))
             raise
         result = AssetResult(
             name=name, out_dir=folder, glb_path=done.glb, preview_sheet=done.sheet, qa_report=done.card, textures=done.textures, views=done.views,
             timings={**tracker.timings, 'total': round(sum(tracker.timings.values()), 2)}, reference_image=reference, prompt=options.prompt,
-            settings={k: v for k, v in asdict(options).items() if k not in ('out_dir', 'force')}, request_key=key,
+            settings={k: v for k, v in asdict(options).items() if k not in ('out_dir', 'force')}, request_key=key, build=build.ordered(),
         )
         result.write_manifest()
         return result

@@ -59,6 +59,11 @@ NODE_STAGES = {
     'surface': 'decode', 'solid': 'decode', 'dense': 'decode', 'smooth': 'decode', 'charts': 'decode',
     'colour_stage': 'texture', 'colour': 'texture', 'colour_voxels': 'texture', 'paint': 'texture', 'relief': 'texture', 'dressed': 'texture', 'final': 'texture', 'save': 'texture',
 }
+PREVIEW_TAPS = {'save_points': 'points', 'save_voxels': 'voxels', 'save_clay': 'clay', 'save_painted': 'painted'}
+PREVIEW_CLASSES = ('MoGePointMapToMesh', 'Foundry3DSaveVoxels', 'PaintMesh')
+POINT_STRIDE = 6
+CLAY_FACES = 15000
+PAINTED_FACES = 60000
 
 
 @dataclass(frozen=True)
@@ -161,6 +166,22 @@ def image_to_3d_graph(picture: str, tinted: str, prefix: str, settings: ShapeSet
         'save': {'class_type': 'SaveGLB', 'inputs': {'mesh': ['final', 0], 'filename_prefix': prefix}},
     })
     return flow
+
+
+def preview_taps(prefix: str, installed=PREVIEW_CLASSES) -> dict:
+    taps = {}
+    if 'MoGePointMapToMesh' in installed:
+        taps['points_mesh'] = {'class_type': 'MoGePointMapToMesh', 'inputs': {'moge_geometry': ['depth', 0], 'batch_index': 0, 'decimation': POINT_STRIDE, 'discontinuity_threshold': 0.04, 'texture': True}}
+        taps['save_points'] = {'class_type': 'SaveGLB', 'inputs': {'mesh': ['points_mesh', 0], 'filename_prefix': f'{prefix}_points'}}
+    if 'Foundry3DSaveVoxels' in installed:
+        taps['save_voxels'] = {'class_type': 'Foundry3DSaveVoxels', 'inputs': {'voxel': ['layout_voxels', 0], 'filename_prefix': f'{prefix}_voxels'}}
+    taps['clay'] = {'class_type': 'DecimateMesh', 'inputs': {'mesh': ['solid', 0], 'target_face_count': CLAY_FACES, 'placement_mode': 'midpoint'}}
+    taps['save_clay'] = {'class_type': 'SaveGLB', 'inputs': {'mesh': ['clay', 0], 'filename_prefix': f'{prefix}_clay'}}
+    if 'PaintMesh' in installed:
+        taps['painted_base'] = {'class_type': 'DecimateMesh', 'inputs': {'mesh': ['dense', 0], 'target_face_count': PAINTED_FACES, 'placement_mode': 'midpoint'}}
+        taps['painted'] = {'class_type': 'PaintMesh', 'inputs': {'mesh': ['painted_base', 0], 'voxel_colors': ['colour_voxels', 0]}}
+        taps['save_painted'] = {'class_type': 'SaveGLB', 'inputs': {'mesh': ['painted', 0], 'filename_prefix': f'{prefix}_painted'}}
+    return taps
 
 
 def required_nodes() -> list[str]:

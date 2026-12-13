@@ -4,16 +4,17 @@ import hashlib
 import io
 import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 from scipy import ndimage
 
-from .comfy import ComfyClient, saved_files
+from .comfy import ComfyClient, node_files, saved_files
 from .errors import ComfyError, FoundryError
-from .graphs import MODELS, ShapeSettings, cutout_graph, image_to_3d_graph
+from .graphs import MODELS, PREVIEW_CLASSES, ShapeSettings, cutout_graph, image_to_3d_graph, preview_taps
+from .previews import BUILD_KINDS, Harvest, cached_previews, cutout_card
 
 SIDE = 1024
 BORDER = 0.03
@@ -32,6 +33,7 @@ class RawMesh:
     digest: str
     cached: bool
     seconds: float
+    previews: dict = field(default_factory=dict)
 
 
 def has_alpha(picture: Image.Image) -> bool:
@@ -105,34 +107,50 @@ def subject_mask(client: ComfyClient, source: Path, picture: Image.Image, tag: s
     return np.asarray(matte) > 127
 
 
-def image_to_3d(get_client, cache_dir: Path, image: Path, settings: ShapeSettings = ShapeSettings(), force: bool = False, on_node=None) -> RawMesh:
+def image_to_3d(get_client, cache_dir: Path, image: Path, settings: ShapeSettings = ShapeSettings(), force: bool = False, on_node=None, on_preview=None, log=None) -> RawMesh:
     image = Path(image)
     if not image.is_file():
         raise FoundryError(f'no picture at {image}')
+    announce = on_preview or (lambda kind, path: None)
     prepared = Path(cache_dir) / 'prepared'
     raw_dir = Path(cache_dir) / 'raw'
     prepared.mkdir(parents=True, exist_ok=True)
     raw_dir.mkdir(parents=True, exist_ok=True)
     source = hashlib.sha1(image.read_bytes()).hexdigest()[:16]
-    plain_path, tinted_path = prepared / f'{source}.png', prepared / f'{source}_tint.png'
+    plain_path, tinted_path, cutout_path = prepared / f'{source}.png', prepared / f'{source}_tint.png', prepared / f'{source}_cutout.png'
     started = time.time()
     client = None
     if force or not (plain_path.is_file() and tinted_path.is_file()):
         picture = Image.open(image)
         picture.load()
         client = get_client()
-        plain, tinted = isolate(picture, subject_mask(client, plain_path, picture, source, on_node))
+        mask = subject_mask(client, plain_path, picture, source, on_node)
+        plain, tinted = isolate(picture, mask)
         plain.save(plain_path)
         tinted.save(tinted_path)
+        cutout_card(picture, clean_mask(mask)).save(cutout_path)
+    if cutout_path.is_file():
+        announce('cutout', cutout_path)
     digest = shape_digest(plain_path, settings)
     target = raw_dir / f'{digest}.glb'
+    kept = Path(cache_dir) / 'previews' / digest
     if target.is_file() and not force:
-        return RawMesh(target, plain_path, digest, True, 0.0)
+        previews = cached_previews(kept)
+        for kind in BUILD_KINDS:
+            if kind in previews:
+                announce(kind, previews[kind])
+        return RawMesh(target, plain_path, digest, True, 0.0, previews)
     client = client or get_client()
+    for stale in cached_previews(kept).values():
+        stale.unlink(missing_ok=True)
+    harvest = Harvest(client, kept, announce, log)
     names = [client.upload_image(path, f'foundry3d_{path.name}') for path in (plain_path, tinted_path)]
-    entry = client.run(image_to_3d_graph(names[0], names[1], f'foundry3d/{digest}', settings), on_node)
-    saved = saved_files(entry, ('.glb',))
+    prefix = f'foundry3d/{digest}'
+    graph = {**image_to_3d_graph(names[0], names[1], prefix, settings), **preview_taps(prefix, client.installed(PREVIEW_CLASSES))}
+    entry = client.run(graph, on_node, on_output=harvest.take)
+    harvest.sweep(entry)
+    saved = node_files(entry, 'save', ('.glb',))
     if not saved:
         raise ComfyError(f'the image-to-3D graph finished without saving a mesh: {json.dumps(entry.get("status"))[:2000]}')
     target.write_bytes(client.view(saved[0]))
-    return RawMesh(target, plain_path, digest, False, time.time() - started)
+    return RawMesh(target, plain_path, digest, False, time.time() - started, dict(harvest.saved))

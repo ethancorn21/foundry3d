@@ -38,7 +38,7 @@ def test_same_request_is_served_from_the_library(ready, fake_comfy):
         events = []
         again = foundry.generate(prompt='a clay jug', on_event=events.append)
     assert again.cached and again.glb_path == first.glb_path and len(fake_comfy.prompts) == sent
-    assert [event['status'] for event in events] == ['cached'] * len(STAGE_KEYS)
+    assert [event['status'] for event in events if event['status'] != 'preview'] == ['cached'] * len(STAGE_KEYS)
 
 
 def test_changed_finish_reuses_the_raw_mesh_and_gets_its_own_folder(ready, fake_comfy):

@@ -21,6 +21,7 @@ from .errors import ComfyError, ConfigError
 START_TIMEOUT = 300
 RUN_TIMEOUT = 3600
 POLL = 1.0
+NODE_PACK = Path(__file__).parent / 'comfy_nodes'
 
 
 class ProgressSocket(threading.Thread):
@@ -118,6 +119,14 @@ class ComfyClient:
     def object_info(self) -> dict:
         return self.request('/object_info', timeout=120)
 
+    def installed(self, classes) -> set[str]:
+        found = set()
+        for name in classes:
+            with contextlib.suppress(OSError, ValueError):
+                if name in self.request(f'/object_info/{urllib.parse.quote(name)}', timeout=30):
+                    found.add(name)
+        return found
+
     def upload_image(self, path: Path, name: str | None = None) -> str:
         boundary = uuid.uuid4().hex
         name = name or Path(path).name
@@ -140,7 +149,7 @@ class ComfyClient:
                 raise
             return (self.output_dir / item.get('subfolder', '') / item['filename']).read_bytes()
 
-    def run(self, graph: dict, on_node=None, timeout: float = RUN_TIMEOUT) -> dict:
+    def run(self, graph: dict, on_node=None, timeout: float = RUN_TIMEOUT, on_output=None) -> dict:
         client_id = uuid.uuid4().hex
         state = {'prompt': None, 'error': None}
 
@@ -152,10 +161,13 @@ class ComfyClient:
                 on_node(str(data['node']), None)
             elif message.get('type') == 'progress' and on_node and data.get('max'):
                 on_node(str(data.get('node')), data['value'] / data['max'])
+            elif message.get('type') == 'executed' and on_output and data.get('node') and isinstance(data.get('output'), dict):
+                with contextlib.suppress(Exception):
+                    on_output(str(data['node']), data['output'])
             elif message.get('type') == 'execution_error':
                 state['error'] = f"{data.get('node_type')}: {data.get('exception_message', '').strip()}"
 
-        listener = ProgressSocket(self.url, client_id, heard) if on_node else None
+        listener = ProgressSocket(self.url, client_id, heard) if on_node or on_output else None
         if listener and listener.connect():
             listener.start()
         else:
@@ -199,6 +211,10 @@ def saved_files(entry: dict, suffixes: tuple[str, ...]) -> list[dict]:
     return found
 
 
+def node_files(entry: dict, node: str, suffixes: tuple[str, ...]) -> list[dict]:
+    return saved_files({'outputs': {node: (entry.get('outputs') or {}).get(node) or {}}}, suffixes)
+
+
 class ManagedComfy:
     def __init__(self, config: Config, work: Path, log=None):
         if not config.comfyui_dir or not (config.comfyui_dir / 'main.py').is_file():
@@ -226,6 +242,9 @@ class ManagedComfy:
         command = [str(self.config.comfyui_python), str(self.config.comfyui_dir / 'main.py'), '--listen', '127.0.0.1', '--port', str(self.config.comfy_port)]
         for flag, sub in (('--output-directory', 'output'), ('--temp-directory', 'temp'), ('--user-directory', 'user'), ('--input-directory', 'input')):
             command += [flag, str(self.work / sub)]
+        extras = self.work / 'foundry3d_paths.yaml'
+        extras.write_text(f'foundry3d:\n  custom_nodes: {json.dumps(str(NODE_PACK))}\n')
+        command += ['--extra-model-paths-config', str(extras)]
         self.log(f'starting ComfyUI on port {self.config.comfy_port}')
         with open(self.work / 'comfy.log', 'w') as log:
             self.proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=str(self.config.comfyui_dir))

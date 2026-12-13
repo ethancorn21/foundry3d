@@ -160,6 +160,16 @@
    "LATENT"
   ]
  },
+ "Foundry3DSaveVoxels": {
+  "input": {
+   "optional": {},
+   "required": {
+    "filename_prefix": "STRING",
+    "voxel": "VOXEL"
+   }
+  },
+  "output": []
+ },
  "ImageCropToMask": {
   "input": {
    "optional": {},
@@ -314,6 +324,21 @@
    "MOGE_GEOMETRY"
   ]
  },
+ "MoGePointMapToMesh": {
+  "input": {
+   "optional": {},
+   "required": {
+    "batch_index": "INT",
+    "decimation": "INT",
+    "discontinuity_threshold": "FLOAT",
+    "moge_geometry": "MOGE_GEOMETRY",
+    "texture": "BOOLEAN"
+   }
+  },
+  "output": [
+   "MESH"
+  ]
+ },
  "ModelSamplingAuraFlow": {
   "input": {
    "optional": {
@@ -340,6 +365,18 @@
   },
   "output": [
    "MODEL"
+  ]
+ },
+ "PaintMesh": {
+  "input": {
+   "optional": {},
+   "required": {
+    "mesh": "MESH",
+    "voxel_colors": "VOXEL"
+   }
+  },
+  "output": [
+   "MESH"
   ]
  },
  "Pixal3DConditioning": {

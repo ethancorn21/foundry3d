@@ -22,10 +22,9 @@ MIP_CHAIN = 4 / 3
 VERTEX_BYTES = 44
 
 
-def read_glb(path: Path) -> tuple[dict, bytes]:
-    data = Path(path).read_bytes()
+def parse_glb(data: bytes, label: str = 'the data') -> tuple[dict, bytes]:
     if len(data) < 20 or struct.unpack_from('<I', data, 0)[0] != MAGIC:
-        raise FoundryError(f'{path} is not a binary glTF (.glb) file')
+        raise FoundryError(f'{label} is not a binary glTF (.glb) file')
     document, binary, offset = None, b'', 12
     while offset + 8 <= len(data):
         size, kind = struct.unpack_from('<II', data, offset)
@@ -36,8 +35,12 @@ def read_glb(path: Path) -> tuple[dict, bytes]:
             binary = body
         offset += 8 + size
     if document is None:
-        raise FoundryError(f'{path} holds no glTF JSON chunk')
+        raise FoundryError(f'{label} holds no glTF JSON chunk')
     return document, binary
+
+
+def read_glb(path: Path) -> tuple[dict, bytes]:
+    return parse_glb(Path(path).read_bytes(), str(path))
 
 
 def write_glb(path: Path, document: dict, binary: bytes):

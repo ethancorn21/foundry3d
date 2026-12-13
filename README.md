@@ -110,6 +110,22 @@ foundry3d serve             # http://127.0.0.1:7860
 
 Type a prompt or drop a picture, pick a material and a plinth, set the triangle budget, press Generate. The eight stages tick off live. The finished asset opens in a Three.js viewer with orbit, turntable, wireframe, lighting presets, ground grid, a bounding-box and quality overlay, and a download button. The seven contact-sheet views and your asset history sit alongside. No build step and no CDN: the page is plain ES modules with Three.js vendored in the package.
 
+**The asset materializes in the viewport while it is being made.** Each stage hands the viewer a real intermediate file the moment ComfyUI or Blender produces it, over a server-sent event stream, and the viewer builds the object out of them on the turntable. You can orbit the whole time.
+
+![Six moments of one generation in the studio viewport: cutout, depth point cloud, voxel structure, clay sculpt, textured preview and the finished asset](docs/showcase/materialization.jpg)
+
+| Badge in the viewport | What you are looking at | Where it comes from |
+|---|---|---|
+| `STAGE 1/8 · REFERENCE IMAGE` | the picture, scanned in on a floating card | Qwen-Image 2.1 output |
+| `STAGE 2/8 · ALPHA CUTOUT` | the backdrop dissolves, the subject stays | BiRefNet matte, as an RGBA PNG |
+| `STAGE 3/8 · 3D DEPTH POINT CLOUD` | the flat cutout extrudes into coloured points | MoGe-2 point map, up to 15,000 points in a ~200 KB `.glb` |
+| `STAGE 5/8 · 32³ VOXEL STRUCTURE` | glowing cubes assemble from the ground up | occupied cells of the Pixal3D coarse layout, a 20 to 35 KB JSON list |
+| `STAGE 6/8 · CLAY SCULPT` | an untextured sculpt rises through the cubes | the decoded surface, decimated to 15,000 triangles |
+| `STAGE 7/8 · PBR TEXTURES` | colour sweeps up the clay | texture voxels painted onto a 60,000-triangle preview |
+| `STAGE 8/8 · FINAL GAME ASSET` | the finished, grounded, quality-gated `.glb` | Blender |
+
+The clay sculpt arrives while the texture model is still sampling, about a minute before the raw mesh is done and nearly three minutes before the finished asset. All of the previews together add about 3 seconds to a generation of roughly 5 minutes. They are saved in the asset's `build/` folder, so **Replay build** in the viewport toolbar plays the sequence again for any asset made this way, in about 20 seconds. A stage with no preview (an older asset, or a ComfyUI server without the bundled voxel node) is skipped and the rest still play.
+
 ### 3. CLI
 
 ```bash
@@ -293,13 +309,20 @@ pip install -e ".[dev]"
 pytest
 ```
 
-The 97 tests need no GPU, ComfyUI or Blender. They cover configuration precedence, the ComfyUI graphs (validated against node schemas recorded from ComfyUI 0.43.1), the whole pipeline over HTTP against a stand-in ComfyUI server, the CLI's `--json` output, the `.glb` inspector on good and deliberately broken meshes, MCP tool discovery and calls over real stdio, and every web studio endpoint.
+The 118 tests need no GPU, ComfyUI or Blender. They cover configuration precedence, the ComfyUI graphs (validated against node schemas recorded from ComfyUI 0.43.1), the whole pipeline over HTTP against a stand-in ComfyUI server, the preview emitters and the live event stream that carries them, the CLI's `--json` output, the `.glb` inspector on good and deliberately broken meshes, MCP tool discovery and calls over real stdio, and every web studio endpoint.
 
 `scripts/verify_studio.mjs` opens the studio in headless Firefox through Playwright, loads an asset in the viewer, fails on any console or page error and saves a screenshot:
 
 ```bash
 foundry3d serve --port 7860 &
 xvfb-run -a node scripts/verify_studio.mjs http://127.0.0.1:7860/ web_studio.png
+```
+
+`scripts/verify_materialize.mjs` does the same for the build sequence. It replays the saved build of the asset on screen, or with `--prompt` runs a real generation, and saves one screenshot per stage:
+
+```bash
+xvfb-run -a node scripts/verify_materialize.mjs http://127.0.0.1:7860/ shots
+xvfb-run -a node scripts/verify_materialize.mjs http://127.0.0.1:7860/ shots --prompt "brass diving helmet"
 ```
 
 ## Layout
@@ -312,6 +335,8 @@ src/foundry3d/
   graphs.py            the three ComfyUI graphs and the checkpoint list
   prompt_to_image.py   stage 1
   image_to_3d.py       stages 2 to 7
+  previews.py          the per-stage preview files the studio materializes
+  comfy_nodes/         one small ComfyUI node that saves the voxel layout
   finish_mesh.py       stage 8 driver, contact sheet
   blender/finish_scene.py   stage 8, runs inside Blender
   inspect_glb.py       pure-Python .glb quality report

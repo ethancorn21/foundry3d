@@ -18,17 +18,41 @@ from .. import materials
 from ..config import Config
 from ..errors import FoundryError
 from ..graphs import ASPECTS
+from ..graphs import STAGE_KEYS
 from ..pipeline import MANIFEST, OPTION_NAMES, AssetResult, Foundry, stage_table
+from ..previews import BUILD_LABEL, BUILD_STAGE, BUILD_STEPS
 from ..setup_models import doctor
 
 STATIC = Path(__file__).parent / 'static'
 UPLOAD_LIMIT = 40 * 2 ** 20
 UPLOAD_TYPES = {'.png', '.jpg', '.jpeg', '.webp'}
 LOG_LINES = 200
+HEARTBEAT = 15.0
+FINISHED = ('done', 'failed')
 WEB_OPTIONS = tuple(name for name in OPTION_NAMES if name not in ('prompt', 'image', 'out_dir'))
 SAFE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
 mimetypes.add_type('model/gltf-binary', '.glb')
 mimetypes.add_type('text/javascript', '.js')
+
+
+def build_table() -> list[dict]:
+    return [{'kind': kind, 'stage': stage, 'index': STAGE_KEYS.index(stage), 'label': label} for kind, stage, _, label in BUILD_STEPS]
+
+
+def build_step(step: dict, library: Path) -> dict | None:
+    try:
+        link = f"/files/{Path(step['path']).relative_to(library).as_posix()}"
+    except ValueError:
+        return None
+    kind = step['kind']
+    shown = {'kind': kind, 'stage': BUILD_STAGE[kind], 'index': STAGE_KEYS.index(BUILD_STAGE[kind]), 'label': BUILD_LABEL[kind], 'url': link}
+    if step.get('box'):
+        shown['box'] = step['box']
+    return shown
+
+
+def build_steps(asset: AssetResult) -> list[dict]:
+    return [shown for shown in (build_step(step, asset.out_dir.parent) for step in asset.build) if shown]
 
 
 def asset_summary(asset: AssetResult) -> dict:
@@ -41,7 +65,7 @@ def asset_summary(asset: AssetResult) -> dict:
         'problems': qa.get('problems', []), 'warnings': qa.get('warnings', []), 'vram': (qa.get('inspection') or {}).get('vramEstimateMB'), 'fileBytes': (qa.get('inspection') or {}).get('fileBytes'),
         'glb': link(asset.glb_path), 'sheet': link(asset.preview_sheet), 'reference': link(asset.reference_image),
         'views': {view: link(path) for view, path in asset.views.items()}, 'textures': {kind: link(path) for kind, path in asset.textures.items()},
-        'timings': asset.timings, 'settings': asset.settings,
+        'timings': asset.timings, 'settings': asset.settings, 'build': build_steps(asset),
     }
 
 
@@ -52,7 +76,7 @@ class Studio:
         self.foundry_factory = foundry_factory or (lambda on_log: Foundry(config, on_log=on_log))
         self.jobs = {}
         self.order = []
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
         self.pending = queue.Queue()
         self.worker = threading.Thread(target=self.work, daemon=True)
         self.worker.start()
@@ -70,6 +94,10 @@ class Studio:
         if not SAFE_NAME.match(name) or not (self.library / name / MANIFEST).is_file():
             return None
         return asset_summary(AssetResult.from_manifest(self.library / name))
+
+    def build(self, name: str) -> dict | None:
+        found = self.asset(name)
+        return {'name': found['name'], 'steps': found['build']} if found else None
 
     def save_upload(self, upload: dict) -> Path:
         suffix = Path(str(upload.get('name', 'picture.png'))).suffix.lower()
@@ -99,7 +127,7 @@ class Studio:
         request = {'prompt': prompt or None, 'image': str(self.save_upload(upload)) if upload else None, **options}
         job = {
             'id': uuid.uuid4().hex[:12], 'status': 'queued', 'created': time.time(), 'label': prompt or Path(request['image']).name,
-            'stages': [{**stage, 'status': 'pending', 'seconds': None, 'progress': None} for stage in stage_table()], 'log': [], 'error': None, 'asset': None, 'request': request,
+            'stages': [{**stage, 'status': 'pending', 'seconds': None, 'progress': None} for stage in stage_table()], 'log': [], 'error': None, 'asset': None, 'request': request, 'previews': [], 'version': 0,
         }
         with self.lock:
             self.jobs[job['id']] = job
@@ -109,7 +137,7 @@ class Studio:
 
     def public(self, job: dict) -> dict:
         with self.lock:
-            return {key: (list(value) if key == 'log' else [dict(stage) for stage in value] if key == 'stages' else value) for key, value in job.items() if key != 'request'} | {'queue_position': self.position(job)}
+            return {key: (list(value) if key == 'log' else [dict(entry) for entry in value] if key in ('stages', 'previews') else value) for key, value in job.items() if key != 'request'} | {'queue_position': self.position(job)}
 
     def position(self, job: dict) -> int:
         waiting = [ident for ident in self.order if self.jobs[ident]['status'] == 'queued']
@@ -118,6 +146,18 @@ class Studio:
     def job(self, ident: str) -> dict | None:
         job = self.jobs.get(ident)
         return self.public(job) if job else None
+
+    def changed(self, job: dict):
+        job['version'] += 1
+        self.lock.notify_all()
+
+    def follow(self, ident: str, seen: int = -1, patience: float = HEARTBEAT) -> dict | None:
+        job = self.jobs.get(ident)
+        if not job:
+            return None
+        with self.lock:
+            self.lock.wait_for(lambda: job['version'] != seen, patience)
+        return self.public(job)
 
     def recent_jobs(self) -> list[dict]:
         return [self.public(self.jobs[ident]) for ident in self.order[-20:]][::-1]
@@ -130,24 +170,33 @@ class Studio:
     def run(self, job: dict):
         def on_event(event):
             with self.lock:
-                stage = job['stages'][event['index']]
-                stage['status'], stage['progress'] = event['status'], event.get('progress')
-                if event.get('seconds') is not None:
-                    stage['seconds'] = event['seconds']
+                if event['status'] == 'preview':
+                    shown = build_step(event, self.library)
+                    if shown:
+                        job['previews'].append({**shown, 'at': round(time.time() - job['started'], 1)})
+                else:
+                    stage = job['stages'][event['index']]
+                    stage['status'], stage['progress'] = event['status'], event.get('progress')
+                    if event.get('seconds') is not None:
+                        stage['seconds'] = event['seconds']
+                self.changed(job)
 
         def on_log(text):
             with self.lock:
                 job['log'] = (job['log'] + [text])[-LOG_LINES:]
+                self.changed(job)
 
         with self.lock:
             job['status'], job['started'] = 'running', time.time()
+            self.changed(job)
         foundry = None
         try:
             foundry = self.foundry_factory(on_log)
             result = foundry.generate(on_event=on_event, out_dir=str(self.library), **job['request'])
             summary = asset_summary(result)
             with self.lock:
-                job['status'], job['asset'] = 'done', summary
+                job['status'], job['asset'], job['finished'] = 'done', summary, time.time()
+                self.changed(job)
         except Exception as problem:
             print(f'foundry3d: job {job["id"]} failed: {problem}', file=sys.stderr, flush=True)
             with self.lock:
@@ -155,16 +204,16 @@ class Studio:
                 for stage in job['stages']:
                     if stage['status'] == 'running':
                         stage['status'] = 'failed'
+                job['finished'] = time.time()
+                self.changed(job)
         finally:
             if foundry:
                 foundry.close()
-            with self.lock:
-                job['finished'] = time.time()
 
     def presets(self) -> dict:
         return {
             'materials': materials.list_materials(), 'plinths': [{'name': name, 'summary': summary} for name, summary in materials.PLINTHS.items()],
-            'textureSizes': list(materials.TEXTURE_SIZES), 'aspects': list(ASPECTS), 'stages': stage_table(),
+            'textureSizes': list(materials.TEXTURE_SIZES), 'aspects': list(ASPECTS), 'stages': stage_table(), 'build': build_table(),
             'defaults': {'tris': 15000, 'material': 'native', 'plinth': 'none', 'texture_res': 2048, 'seed': 42, 'size': 1.0},
             'library': str(self.library),
         }
@@ -211,6 +260,27 @@ def make_handler(studio: Studio):
                             break
                         self.wfile.write(chunk)
 
+        def send_events(self, ident: str):
+            if not studio.job(ident):
+                return self.send_json({'error': 'no such job'}, 404)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Accel-Buffering', 'no')
+            self.end_headers()
+            seen = -1
+            try:
+                while True:
+                    job = studio.follow(ident, seen)
+                    fresh = job['version'] != seen
+                    seen = job['version']
+                    self.wfile.write(f'data: {json.dumps(job)}\n\n'.encode() if fresh else b': waiting\n\n')
+                    self.wfile.flush()
+                    if job['status'] in FINISHED:
+                        return
+            except OSError:
+                return
+
         def do_HEAD(self):
             self.do_GET()
 
@@ -229,11 +299,16 @@ def make_handler(studio: Studio):
                 return self.send_json(studio.presets())
             if route == '/api/assets':
                 return self.send_json({'assets': studio.assets()})
+            if route.startswith('/api/assets/') and route.endswith('/build'):
+                found = studio.build(route[len('/api/assets/'):-len('/build')])
+                return self.send_json(found, 200) if found else self.send_json({'error': 'no such asset'}, 404)
             if route.startswith('/api/assets/'):
                 found = studio.asset(route[len('/api/assets/'):])
                 return self.send_json(found, 200) if found else self.send_json({'error': 'no such asset'}, 404)
             if route == '/api/jobs':
                 return self.send_json({'jobs': studio.recent_jobs()})
+            if route.startswith('/api/jobs/') and route.endswith('/events'):
+                return self.send_events(route[len('/api/jobs/'):-len('/events')])
             if route.startswith('/api/jobs/'):
                 found = studio.job(route[len('/api/jobs/'):])
                 return self.send_json(found, 200) if found else self.send_json({'error': 'no such job'}, 404)
