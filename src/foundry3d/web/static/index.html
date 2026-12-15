@@ -92,6 +92,13 @@
         <span>Generate one on the left or pick one from the history.</span>
       </div>
       <div class="overlay" id="overlay" hidden></div>
+      <div class="notice" id="notice" role="status" hidden></div>
+      <div class="alert" id="alert" role="alert" hidden>
+        <button type="button" class="close" id="alert-close" aria-label="Dismiss">&times;</button>
+        <strong id="alert-title"></strong>
+        <p id="alert-text"></p>
+        <details><summary>Full error</summary><pre id="alert-detail"></pre></details>
+      </div>
       <div class="badge-stage" id="stage-badge" role="status" hidden>
         <b id="stage-count"></b><span id="stage-name"></span>
         <i class="ticks" id="stage-ticks"></i>

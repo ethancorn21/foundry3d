@@ -184,6 +184,7 @@ asset.qa_report       # dict: triangles, solids, nonManifoldEdges, bounds, zMin,
 asset.textures        # {'colour': ..., 'finish': ..., 'normal': ...}
 asset.timings         # seconds per stage
 asset.passed          # True
+asset.verdict         # 'pass', or 'warn' for a best-effort mesh that is not watertight (strict=True raises instead)
 ```
 
 `generate(image="photo.jpg", ...)` starts from a picture. `Foundry().inspect("model.glb")` checks any file. `on_event=callback` receives stage progress.

@@ -202,11 +202,48 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .overlay .verdict { font: 700 12px var(--font); letter-spacing: 0.08em; margin-bottom: 4px; }
 .overlay .verdict.pass { color: var(--pass); }
 .overlay .verdict.fail { color: var(--fail); }
+.overlay .verdict.warn { color: var(--warn); }
+.overlay .note { color: var(--warn); }
 .overlay dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 0 14px; }
 .overlay dt { color: var(--ink-faint); }
 .overlay dd { margin: 0; text-align: right; }
 .overlay .bad { color: var(--fail); }
 .overlay .good { color: var(--pass); }
+
+.notice {
+  position: absolute;
+  left: 50%;
+  bottom: 58px;
+  transform: translateX(-50%);
+  max-width: min(560px, calc(100% - 24px));
+  background: #0e1013e8;
+  border: 1px solid var(--warn);
+  border-radius: 8px;
+  padding: 7px 12px;
+  color: var(--warn);
+  font: 600 12px/1.4 var(--font);
+  text-align: center;
+}
+.notice.fail { border-color: var(--fail); color: var(--fail); }
+
+.alert {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(620px, calc(100% - 24px));
+  background: #160d0cf5;
+  border: 1px solid var(--fail);
+  border-radius: var(--radius);
+  padding: 14px 52px 12px 16px;
+  z-index: 5;
+  box-shadow: 0 12px 40px #000a;
+}
+.alert strong { display: block; color: var(--fail); font-size: 14px; letter-spacing: 0.02em; }
+.alert p { margin: 6px 0 8px; color: var(--ink); overflow-wrap: anywhere; }
+.alert summary { color: var(--ink-soft); font-size: 12px; cursor: pointer; }
+.alert pre { margin: 8px 0 0; max-height: 220px; overflow: auto; font: 11px/1.5 var(--mono); color: var(--ink-soft); white-space: pre-wrap; overflow-wrap: anywhere; }
+.alert .close { top: 10px; right: 10px; width: 30px; height: 30px; font-size: 18px; }
 
 .badge-stage {
   position: absolute;
@@ -284,6 +321,7 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 .card .badge { font: 700 10px var(--font); letter-spacing: 0.06em; }
 .card .badge.pass { color: var(--pass); }
 .card .badge.fail { color: var(--fail); }
+.card .badge.warn { color: var(--warn); }
 .count { font-family: var(--mono); color: var(--ink-faint); font-weight: 500; }
 
 .lightbox { position: fixed; inset: 0; background: #07080af0; display: grid; place-items: center; z-index: 10; padding: 40px; }

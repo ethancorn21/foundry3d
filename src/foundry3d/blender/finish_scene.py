@@ -11,12 +11,14 @@ from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 from mathutils.geometry import convex_hull_2d
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import manifold
+
 CAGE_VOXEL = 0.0016
-STRAY = 0.002
-SHEET_RIM = 60
+SHELL_DENSITY, SHELL_OVER = 2.5, 4.0
 WELD = 1e-5
 SLIVER, SLIVER_PASSES = 1e-6, 6
-SOUND_SHARE = 0.3
+SOUND_SHARE, SOUND_FLAWS = 0.3, 0.001
 FOLD, FOLD_PASSES = -0.2, 6
 VIEWS = (('front', 0, 8, 1.0, 0.5), ('quarter', 40, 22, 1.0, 0.5), ('side', 90, 8, 1.0, 0.5), ('back', 180, 8, 1.0, 0.5), ('top', 20, 76, 1.0, 0.5), ('detail', 30, 14, 2.0, 0.7), ('base_contact', 25, 3, 2.0, 0.08))
 VIEW_SIDE, VIEW_LENS, VIEW_SAMPLES, VIEW_FIT = 640, 85.0, 48, 0.88
@@ -41,7 +43,6 @@ COLOUR_QUALITY = 90
 UV_CRUSH = 0.05
 ALONE_APART, ALONE_ROW = 3.0, 64
 CAGE_OUT, CAGE_REACH = 0.025, 0.07
-MEND_HOLE, MEND_PASSES = 0, 8
 CUT_ABOVE, BARE_CUT = 0.004, 0.004
 SINK, PLINTH_MARGIN, PLINTH_BEVEL, PLINTH_SIDES, PLINTH_SHADE = 0.003, 0.022, 0.2, 48, 0.8
 SETTLE = 0.001
@@ -153,16 +154,18 @@ def native_maps(obj):
     return found
 
 
+def measured(group):
+    corners = np.array([v.co for f in group for v in f.verts], dtype=np.float64)
+    return {'faces': len(group), 'volume': signed_volume(group), 'rim': sum(e.is_boundary for f in group for e in f.edges), 'low': corners.min(axis=0), 'high': corners.max(axis=0)}
+
+
 def drop_strays(bm):
-    groups = [(signed_volume(g), g) for g in islands(bm)]
-    largest, body = max(groups, key=lambda item: len(item[1]))
-    if largest < 0:
-        bmesh.ops.reverse_faces(bm, faces=bm.faces)
-        groups = [(-volume, g) for volume, g in groups]
-        largest = -largest
-    sheets = [g for _, g in groups if g is not body and sum(e.is_boundary for f in g for e in f.edges) > SHEET_RIM]
-    small = [g for volume, g in groups if g is not body and volume < STRAY * largest]
-    bmesh.ops.delete(bm, geom=list({f for g in sheets + small for f in g}), context='FACES')
+    groups = list(islands(bm))
+    drop, flip = manifold.strays([measured(group) for group in groups])
+    turned = [f for k in flip for f in groups[k]]
+    if turned:
+        bmesh.ops.reverse_faces(bm, faces=turned)
+    bmesh.ops.delete(bm, geom=[f for k in drop for f in groups[k]], context='FACES')
     bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_faces], context='VERTS')
     return len(groups)
 
@@ -405,6 +408,80 @@ def collapse(obj, tris, protect, focus, keep):
     bpy.data.meshes.remove(whole)
 
 
+def bad_edges(bm):
+    return sum(len(e.link_faces) != 2 for e in bm.edges)
+
+
+def guarded(bm, step):
+    spare, before = bm.copy(), bad_edges(bm)
+    step(bm)
+    bmesh.ops.triangulate(bm, faces=bm.faces)
+    if bad_edges(bm) > before:
+        bm.free()
+        return spare, False
+    spare.free()
+    return bm, True
+
+
+def collapsible(wanted):
+    taken, chosen = set(), []
+    for edge in sorted(wanted, key=lambda e: e.calc_length()):
+        if len(edge.link_faces) != 2:
+            continue
+        a, b = edge.verts
+        beside_a, beside_b = {e.other_vert(a) for e in a.link_edges}, {e.other_vert(b) for e in b.link_edges}
+        opposite = {v for f in edge.link_faces for v in f.verts} - {a, b}
+        reach = beside_a | beside_b
+        if beside_a & beside_b != opposite or reach & taken:
+            continue
+        taken |= reach
+        chosen.append(edge)
+    return chosen
+
+
+def shortest_edges(faces):
+    return {min(f.edges, key=lambda e: e.calc_length()) for f in faces}
+
+
+def relieved(bm, pick, passes):
+    for _ in range(passes):
+        edges = collapsible(pick(bm))
+        if not edges:
+            break
+        bm, held = guarded(bm, lambda mesh: bmesh.ops.collapse(mesh, edges=edges))
+        if not held:
+            break
+    return bm
+
+
+def sealed(mesh, bm):
+    bm.verts.index_update()
+    points, faces, report = manifold.seal([v.co[:] for v in bm.verts], [[v.index for v in f.verts] for f in bm.faces])
+    bm.free()
+    mesh.clear_geometry()
+    mesh.from_pydata(points, [], faces)
+    mesh.update()
+    return report
+
+
+def tidy(mesh):
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bmesh.ops.triangulate(bm, faces=bm.faces)
+    bm, _ = guarded(bm, lambda mesh: bmesh.ops.remove_doubles(mesh, verts=mesh.verts, dist=WELD))
+    bm, _ = guarded(bm, lambda mesh: bmesh.ops.dissolve_degenerate(mesh, edges=mesh.edges, dist=WELD))
+    report = sealed(mesh, bm)
+    if report['flawsBefore']:
+        say(f"repair mended {report['flawsBefore'] - report['flaws']} of {report['flawsBefore']} open or miswound edges in {report['passes']} pass(es)")
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    bm = relieved(bm, lambda mesh: shortest_edges(f for f in mesh.faces if f.calc_area() < SLIVER), SLIVER_PASSES)
+    bm = relieved(bm, lambda mesh: shortest_edges(folded(mesh)), FOLD_PASSES)
+    bm.to_mesh(mesh)
+    bm.free()
+    mesh.update()
+
+
 def thinned(source, tris, voxel, protect, focus, keep):
     obj = source.copy()
     obj.data = source.data.copy()
@@ -414,67 +491,48 @@ def thinned(source, tris, voxel, protect, focus, keep):
         obj.data.uv_layers.remove(obj.data.uv_layers[0])
     if voxel:
         shell(obj, voxel)
-    collapse(obj, tris, protect, focus, keep)
-    bm = bmesh.new()
-    bm.from_mesh(obj.data)
-    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=WELD)
-    bmesh.ops.dissolve_degenerate(bm, edges=bm.edges, dist=WELD)
-    bmesh.ops.triangulate(bm, faces=bm.faces)
-    for _ in range(SLIVER_PASSES):
-        shortest = {min(f.edges, key=lambda e: e.calc_length()) for f in bm.faces if f.calc_area() < SLIVER}
-        if not shortest:
-            break
-        bmesh.ops.collapse(bm, edges=list(shortest))
-        bmesh.ops.triangulate(bm, faces=bm.faces)
-    for _ in range(FOLD_PASSES):
-        bent = folded(bm)
-        if not bent:
-            break
-        bmesh.ops.collapse(bm, edges=list({min(f.edges, key=lambda e: e.calc_length()) for f in bent}))
-        bmesh.ops.triangulate(bm, faces=bm.faces)
-    for _ in range(MEND_PASSES):
-        crowded = {f for e in bm.edges if len(e.link_faces) > 2 for f in e.link_faces} | {f for v in bm.verts if not v.is_manifold and not v.is_boundary for f in v.link_faces}
-        if crowded:
-            bmesh.ops.delete(bm, geom=list(crowded), context='FACES')
-        bmesh.ops.delete(bm, geom=[e for e in bm.edges if not e.link_faces], context='EDGES')
-        bmesh.ops.delete(bm, geom=[v for v in bm.verts if not v.link_edges], context='VERTS')
-        rim = [e for e in bm.edges if e.is_boundary]
-        if not rim:
-            break
-        bmesh.ops.holes_fill(bm, edges=rim, sides=MEND_HOLE)
-        bmesh.ops.triangulate(bm, faces=bm.faces)
-    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-    inverted = [f for group in islands(bm) if signed_volume(group) < 0 for f in group]
-    if inverted:
-        bmesh.ops.reverse_faces(bm, faces=inverted)
-    bm.to_mesh(obj.data)
-    bm.free()
+        collapse(obj, tris, 'none', focus, 0.0)
+    else:
+        collapse(obj, tris, protect, focus, keep)
+    tidy(obj.data)
     return obj
 
 
-def closed_low(source, tris, sound, protect, focus, keep):
-    spare = None
+def shell_voxel(mesh, tris):
+    area = sum(p.area for p in mesh.polygons)
+    return max(CAGE_VOXEL, math.sqrt(SHELL_DENSITY * area / (SHELL_OVER * tris)))
+
+
+def closed_low(source, tris, sound, whole, protect, focus, keep, strict):
+    best = None
+    wrap = shell_voxel(source.data, tris)
     for coarser, share in ATTEMPTS:
-        voxel = CAGE_VOXEL * coarser
+        if coarser and best and manifold.closed(best[2], tris, sound, whole):
+            break
+        voxel = wrap * coarser
         obj = thinned(source, round(tris * share), voxel, protect, focus, keep)
         report = audit(obj.data)
-        closed = not report['nonManifoldEdges'] and not report['insideOutSolids'] and report['volume'] > sound
-        if closed and not report['foldedFaces']:
-            if spare:
-                bpy.data.objects.remove(spare[0], do_unlink=True)
+        rank = manifold.defects(report, tris, sound, whole)
+        if not any(rank):
+            if best:
+                bpy.data.objects.remove(best[0], do_unlink=True)
             return obj, voxel
         where = f'a {voxel:.4f} shell' if voxel else 'the raw surface'
-        say(f'low mesh of {round(tris * share)} triangles from {where} left {report["nonManifoldEdges"]} open edges, {report["insideOutSolids"]} inside-out solids, {report["foldedFaces"]} folded faces, volume {report["volume"]}; trying the next wrap')
-        if closed and (not spare or report['foldedFaces'] < spare[2]):
-            if spare:
-                bpy.data.objects.remove(spare[0], do_unlink=True)
-            spare = (obj, voxel, report['foldedFaces'])
-        else:
+        say(f'low mesh of {report["triangles"]} triangles from {where} left {report["nonManifoldEdges"]} open edges, {report["insideOutSolids"]} inside-out solids, {report["foldedFaces"]} folded faces, volume {report["volume"]}; trying the next wrap')
+        if best and (rank >= best[3] or voxel and rank[:2] != (0, 0)):
             bpy.data.objects.remove(obj, do_unlink=True)
-    if spare:
-        say(f'kept the closed mesh with the fewest folded faces ({spare[2]})')
-        return spare[0], spare[1]
-    raise SystemExit('no closed mesh after decimation; raise --tris or try another seed')
+            continue
+        if best:
+            bpy.data.objects.remove(best[0], do_unlink=True)
+        best = (obj, voxel, report, rank)
+    obj, voxel, report, rank = best
+    if manifold.closed(report, tris, sound, whole):
+        say(f'kept the closed mesh with the fewest folded faces ({report["foldedFaces"]})')
+        return obj, voxel
+    if strict:
+        raise SystemExit(f'no closed mesh after decimation and repair ({report["nonManifoldEdges"]} open edges at best); raise --tris or try another seed')
+    say(f'best effort: no attempt closed completely; kept the cleanest mesh with {report["nonManifoldEdges"]} open edges, {report["insideOutSolids"]} inside-out solids and {report["foldedFaces"]} folded faces')
+    return obj, voxel
 
 
 def settle(obj):
@@ -483,8 +541,8 @@ def settle(obj):
     lowest = min(v.co.z for v in mesh.vertices)
     for v in mesh.vertices:
         v.co.z = 0.0 if v.co.z - lowest < SETTLE else v.co.z - lowest
-    report = audit(mesh)
-    if report['nonManifoldEdges'] or report['insideOutSolids'] or report['foldedFaces']:
+    was, report = audit(before), audit(mesh)
+    if any(report[flaw] > was[flaw] for flaw in ('nonManifoldEdges', 'insideOutSolids', 'foldedFaces')):
         obj.data = before
         bpy.data.meshes.remove(mesh)
         for v in obj.data.vertices:
@@ -976,8 +1034,8 @@ def main():
         low_slab, _ = plinth_mesh(f'{name}_seat', spec['plinth'], shape['footprint'], spec['plinth_height'])
         budget -= triangle_count(low_slab.data)
     focus = spec['focus'] * size[2] if spec['protect'] == 'top' else NO_ZONE
-    sound = SOUND_SHARE * mended['volume'] if mended['volume'] > 0 and not mended['nonManifoldEdges'] else 1e-7
-    figure, voxel = closed_low(high, budget, sound, spec['protect'], focus, spec['protect_strength'])
+    sound = SOUND_SHARE * mended['volume'] if mended['volume'] > 0 and mended['nonManifoldEdges'] <= SOUND_FLAWS * mended['triangles'] else 1e-7
+    figure, voxel = closed_low(high, budget, sound, mended['solids'], spec['protect'], focus, spec['protect_strength'], bool(spec.get('strict')))
     if not low_slab:
         settle(figure)
     low = joined(figure, low_slab, name)

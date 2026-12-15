@@ -6,8 +6,9 @@ import pytest
 from PIL import Image
 
 from foundry3d.config import Config
-from foundry3d.errors import ConfigError, FinishError, FoundryError
-from foundry3d.finish_mesh import VIEW_NAMES, FinishSettings, blender_version, contact_sheet, finish_mesh, scene_spec
+from conftest import OPEN_CUBE, build_glb
+from foundry3d.errors import ConfigError, FinishError, FoundryError, QualityError
+from foundry3d.finish_mesh import SHEET_VERDICTS, VIEW_NAMES, FinishSettings, blender_version, contact_sheet, finish_mesh, judged, open_edges_of, scene_spec, verdict_of
 from foundry3d.graphs import CHECKPOINTS, Checkpoint
 from foundry3d.materials import MATERIALS, parse_colour, resolve_material
 from foundry3d.setup_models import blender_check, doctor, download, gpu_check, present, setup, static_nodes
@@ -170,3 +171,47 @@ def test_finish_driver_reads_the_card_links_occlusion_and_builds_the_sheet(tmp_p
     assert result.inspection['materials'][0]['occlusionTexture'] is True
     saved = json.loads((out / 'x.json').read_text())
     assert saved['passed'] and saved['inspection']['nonManifoldEdges'] == 0
+
+
+def blender_that_leaves_open_edges(tmp_path, out):
+    torn = build_glb(tmp_path / 'torn.glb', faces=OPEN_CUBE)
+    card = {'name': 'x', 'passed': False, 'problems': ['4 non-manifold edges'], 'warnings': [], 'triangles': 10, 'triangleBudget': 15000, 'solids': 1, 'nonManifoldEdges': 4, 'insideOutSolids': 0, 'size': [1, 1, 1], 'zMin': 0.0, 'material': 'native', 'plinth': 'none', 'textureSize': 2048, 'textures': {'colour': 'x_basecolor.jpg'}}
+    (tmp_path / 'card.json').write_text(json.dumps(card))
+    Image.new('RGB', (32, 32)).save(tmp_path / 'view.jpg')
+    copies = ' '.join(f'cp {tmp_path}/view.jpg {out}/views/x_{view}.jpg;' for view in VIEW_NAMES)
+    script = tmp_path / 'blender'
+    script.write_text(f'#!/bin/sh\necho "[finish] best effort: kept the cleanest mesh with 4 open edges"\nmkdir -p {out}/views\ncp {torn} {out}/x.glb\ncp {tmp_path}/card.json {out}/x.json\n{copies}\necho "quality gate failed: 4 non-manifold edges"\nexit 1\n')
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script
+
+
+def test_best_effort_finish_keeps_an_open_mesh_and_marks_it_warn(tmp_path, cube_glb):
+    out = tmp_path / 'out'
+    script = blender_that_leaves_open_edges(tmp_path, out)
+    result = finish_mesh(Config(blender=script, sources={}), cube_glb, 'x', out, FinishSettings(strict=False))
+    assert result.card['verdict'] == 'warn' and result.card['passed'] is False and result.card['openEdges'] == 4 and result.card['strict'] is False
+    assert result.card['problems'] == ['4 non-manifold edges', 'exported file: 4 non-manifold edges']
+    assert result.glb.is_file() and result.sheet.is_file() and len(result.views) == 7
+    saved = json.loads((out / 'x.json').read_text())
+    assert saved['verdict'] == 'warn' and saved['inspection']['nonManifoldEdges'] == 4
+    amber = SHEET_VERDICTS['warn'][1]
+    sheet = Image.open(result.sheet).convert('RGB')
+    assert any(all(abs(a - b) < 40 for a, b in zip(sheet.getpixel((x, y)), amber)) for x in range(96, 128, 1) for y in range(32, 48))
+
+
+def test_strict_finish_refuses_the_same_open_mesh_but_keeps_its_files(tmp_path, cube_glb):
+    out = tmp_path / 'out'
+    script = blender_that_leaves_open_edges(tmp_path, out)
+    with pytest.raises(QualityError, match='4 non-manifold edges'):
+        finish_mesh(Config(blender=script, sources={}), cube_glb, 'x', out, FinishSettings(strict=True))
+    saved = json.loads((out / 'x.json').read_text())
+    assert saved['verdict'] == 'fail' and saved['strict'] is True and (out / 'x.glb').is_file()
+
+
+def test_verdicts_and_the_strict_flag_in_the_scene_spec(tmp_path):
+    assert (judged(True, False), judged(True, True), judged(False, False), judged(False, True)) == ('pass', 'pass', 'warn', 'fail')
+    assert verdict_of({'passed': True}) == 'pass' and verdict_of({'passed': False}) == 'fail' and verdict_of({'passed': False, 'verdict': 'warn'}) == 'warn'
+    assert open_edges_of({'nonManifoldEdges': 0, 'inspection': {'nonManifoldEdges': 6}}) == 6 and open_edges_of({}) == 0
+    assert FinishSettings().strict is False
+    assert scene_spec(FinishSettings(), tmp_path / 'raw.glb', 'thing', tmp_path, 'abc', None)['strict'] is False
+    assert scene_spec(FinishSettings(strict=True), tmp_path / 'raw.glb', 'thing', tmp_path, 'abc', None)['strict'] is True

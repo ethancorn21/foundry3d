@@ -10,7 +10,7 @@ from pathlib import Path
 from . import materials
 from .config import load_config
 from .errors import FoundryError, QualityError
-from .finish_mesh import BASES, PROTECTIONS
+from .finish_mesh import BASES, PROTECTIONS, open_edges_of
 from .graphs import ASPECTS, STAGES
 from .prompt_to_image import DEFAULT_NEGATIVE
 
@@ -79,6 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument('--voxels', type=int, default=1536, choices=(512, 1024, 1536), help='O-Voxel resolution of the shape stage (default 1536)')
     generate.add_argument('--no-views', action='store_true', help='skip the 7-angle contact sheet')
     generate.add_argument('--force', action='store_true', help='ignore cached pictures, meshes and assets')
+    generate.add_argument('--strict', action='store_true', help='fail (exit 2) unless the mesh is closed, grounded and within budget; by default a mesh that could not be fully closed is still finished and marked WARN')
     generate.add_argument('--json', action='store_true', help='print one JSON document on stdout and nothing else')
 
     inspect = commands.add_parser('inspect', help='quality report for any .glb file')
@@ -158,7 +159,7 @@ def command_generate(args, config) -> int:
             plinth=args.plinth, plinth_height=args.plinth_height, plinth_color=args.plinth_color, texture_res=args.texture_res, seed=args.seed,
             negative_prompt=args.negative, aspect=args.aspect, guidance=args.guidance, raw_prompt=args.raw_prompt, roughness_scale=args.roughness_scale,
             metallic_scale=args.metallic_scale, ao_strength=args.ao_strength, base=args.base, level=not args.no_level, align=args.align, yaw=args.yaw,
-            size=args.size, protect=args.protect, protect_strength=args.protect_strength, voxels=args.voxels, views=not args.no_views, force=args.force,
+            size=args.size, protect=args.protect, protect_strength=args.protect_strength, voxels=args.voxels, views=not args.no_views, force=args.force, strict=args.strict,
         )
     finally:
         foundry.close()
@@ -167,7 +168,10 @@ def command_generate(args, config) -> int:
         return 0
     qa = result.qa_report
     say()
-    say(paint(f"  PASS  {qa['triangles']:,} triangles, {qa['solids']} closed solid(s), {qa['nonManifoldEdges']} non-manifold edges, z min {qa['zMin']:.3f}", 'ok', sys.stderr))
+    warned = result.verdict == 'warn'
+    say(paint(f"  {'WARN' if warned else 'PASS'}  {qa['triangles']:,} triangles, {qa['solids']} solid(s), {open_edges_of(qa)} non-manifold edges, z min {qa['zMin']:.3f}", 'warn' if warned else 'ok', sys.stderr))
+    for problem in qa.get('problems', []) if warned else []:
+        say(paint(f'  ! {problem}', 'warn', sys.stderr))
     print(f'asset      {result.glb_path}')
     if result.preview_sheet:
         print(f'sheet      {result.preview_sheet}')

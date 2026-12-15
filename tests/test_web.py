@@ -108,3 +108,35 @@ def test_files_cannot_escape_the_library(studio, ready):
 def test_environment_endpoint(studio):
     report = json.loads(fetch(studio + '/api/environment')[2])
     assert {check['name'] for check in report['checks']} >= {'comfyui', 'gpu', 'checkpoints', 'blender'}
+
+
+def test_best_effort_job_is_done_and_listed_as_warn(studio, torn):
+    job = wait_for(studio, json.loads(fetch(studio + '/api/jobs', {'prompt': 'a pair of shoes'})[2])['id'])
+    assert job['status'] == 'done' and job['error'] is None
+    asset = job['asset']
+    assert asset['verdict'] == 'warn' and asset['passed'] is False and asset['openEdges'] == 4 and asset['problems'] == ['4 non-manifold edges']
+    assert fetch(studio + asset['glb'])[0] == 200
+    listing = json.loads(fetch(studio + '/api/assets')[2])['assets']
+    assert [(entry['name'], entry['verdict'], entry['openEdges']) for entry in listing] == [('a-pair-of-shoes', 'warn', 4)]
+
+
+def test_failed_job_names_its_stage_and_leaves_no_folder(studio, broken):
+    job = wait_for(studio, json.loads(fetch(studio + '/api/jobs', {'prompt': 'a doomed thing'})[2])['id'])
+    assert job['status'] == 'failed' and 'no closed mesh' in job['error'] and job['asset'] is None
+    assert [stage['key'] for stage in job['stages'] if stage['status'] == 'failed'] == ['finish']
+    assert json.loads(fetch(studio + '/api/assets')[2])['assets'] == [] and list(broken.output_dir.iterdir()) == []
+    assert json.loads(fetch(studio + '/api/jobs')[2])['jobs'][0]['id'] == job['id']
+
+
+def test_the_page_can_show_a_warn_badge_and_a_failure_banner(studio):
+    page = fetch(studio + '/')[2].decode()
+    script = fetch(studio + '/static/app.js')[2].decode()
+    style = fetch(studio + '/static/style.css')[2].decode()
+    assert 'id="alert"' in page and 'id="alert-close"' in page and 'id="notice"' in page
+    assert 'alertJob(job)' in script and 'verdictOf(asset)' in script and 'window.alert' not in script
+    assert '.card .badge.warn' in style and '.alert' in style and 'var(--warn)' in style
+
+
+def test_strict_cannot_be_switched_on_from_the_web_form(studio, torn):
+    job = wait_for(studio, json.loads(fetch(studio + '/api/jobs', {'prompt': 'a pair of shoes', 'options': {'strict': True}})[2])['id'])
+    assert job['status'] == 'done' and job['asset']['verdict'] == 'warn'

@@ -282,6 +282,41 @@ def fake_comfy(tmp_path):
     server.close()
 
 
+OPEN_CUBE = CUBE_FACES[:-2]
+
+
+def torn_finish(config, raw, name, out, settings, source='', reference=None, log=None):
+    from foundry3d.errors import QualityError
+    from foundry3d.finish_mesh import judged
+    done = fake_finish(config, raw, name, out, settings, source, reference, log)
+    build_glb(done.glb, faces=OPEN_CUBE)
+    done.card.update(passed=False, nonManifoldEdges=4, openEdges=4, problems=['4 non-manifold edges'], verdict=judged(False, settings.strict), strict=settings.strict)
+    (Path(out) / f'{name}.json').write_text(json.dumps(done.card))
+    if settings.strict:
+        raise QualityError(f'{name} failed the quality gate: 4 non-manifold edges. Files were kept in {out} for inspection.')
+    return done
+
+
+def broken_finish(config, raw, name, out, settings, source='', reference=None, log=None):
+    from foundry3d.errors import FinishError
+    (Path(out) / f'{name}_basecolor.jpg').write_bytes(b'half written')
+    raise FinishError('Blender finishing failed (exit 1):\nno closed mesh after decimation and repair')
+
+
+@pytest.fixture
+def torn(monkeypatch, ready):
+    import foundry3d.pipeline
+    monkeypatch.setattr(foundry3d.pipeline, 'finish_mesh', torn_finish)
+    return ready
+
+
+@pytest.fixture
+def broken(monkeypatch, ready):
+    import foundry3d.pipeline
+    monkeypatch.setattr(foundry3d.pipeline, 'finish_mesh', broken_finish)
+    return ready
+
+
 @pytest.fixture
 def ready(monkeypatch, config, fake_comfy):
     import foundry3d.comfy

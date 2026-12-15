@@ -19,6 +19,7 @@ from ..config import Config
 from ..errors import FoundryError
 from ..graphs import ASPECTS
 from ..graphs import STAGE_KEYS
+from ..finish_mesh import open_edges_of
 from ..pipeline import MANIFEST, OPTION_NAMES, AssetResult, Foundry, stage_table
 from ..previews import BUILD_LABEL, BUILD_STAGE, BUILD_STEPS
 from ..setup_models import doctor
@@ -29,7 +30,7 @@ UPLOAD_TYPES = {'.png', '.jpg', '.jpeg', '.webp'}
 LOG_LINES = 200
 HEARTBEAT = 15.0
 FINISHED = ('done', 'failed')
-WEB_OPTIONS = tuple(name for name in OPTION_NAMES if name not in ('prompt', 'image', 'out_dir'))
+WEB_OPTIONS = tuple(name for name in OPTION_NAMES if name not in ('prompt', 'image', 'out_dir', 'strict'))
 SAFE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
 mimetypes.add_type('model/gltf-binary', '.glb')
 mimetypes.add_type('text/javascript', '.js')
@@ -59,7 +60,7 @@ def asset_summary(asset: AssetResult) -> dict:
     link = lambda path: f'/files/{asset.name}/{Path(path).relative_to(asset.out_dir).as_posix()}' if path else None
     qa = asset.qa_report
     return {
-        'name': asset.name, 'created': asset.created, 'passed': asset.passed, 'prompt': asset.prompt,
+        'name': asset.name, 'created': asset.created, 'passed': asset.passed, 'verdict': asset.verdict, 'openEdges': open_edges_of(qa), 'foldedFaces': qa.get('foldedFaces'), 'prompt': asset.prompt,
         'triangles': qa.get('triangles'), 'solids': qa.get('solids'), 'nonManifoldEdges': qa.get('nonManifoldEdges'), 'insideOutSolids': qa.get('insideOutSolids'),
         'size': qa.get('size'), 'bounds': qa.get('bounds'), 'zMin': qa.get('zMin'), 'material': qa.get('material'), 'plinth': qa.get('plinth'), 'textureSize': qa.get('textureSize'),
         'problems': qa.get('problems', []), 'warnings': qa.get('warnings', []), 'vram': (qa.get('inspection') or {}).get('vramEstimateMB'), 'fileBytes': (qa.get('inspection') or {}).get('fileBytes'),

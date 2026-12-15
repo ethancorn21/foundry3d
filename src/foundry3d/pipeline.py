@@ -10,8 +10,8 @@ from pathlib import Path
 
 from .comfy import ComfySession
 from .config import Config, load_config
-from .errors import FoundryError
-from .finish_mesh import FinishSettings, finish_mesh
+from .errors import FoundryError, QualityError
+from .finish_mesh import FinishSettings, finish_mesh, finish_outputs, verdict_of
 from .graphs import NODE_STAGES, STAGE_KEYS, STAGES, ShapeSettings
 from .image_to_3d import image_to_3d
 from .inspect_glb import inspect_glb
@@ -52,15 +52,16 @@ class GenerateOptions:
     voxels: int = 1536
     views: bool = True
     force: bool = False
+    strict: bool = False
 
     def finish_settings(self) -> FinishSettings:
-        return FinishSettings(tris=self.tris, material=self.material, roughness_scale=self.roughness_scale, metallic_scale=self.metallic_scale, ao_strength=self.ao_strength, plinth=self.plinth, plinth_height=self.plinth_height, plinth_color=self.plinth_color, base=self.base, level=self.level, align=self.align, yaw=self.yaw, size=self.size, protect=self.protect, protect_strength=self.protect_strength, texture=self.texture_res, views=self.views).validated()
+        return FinishSettings(tris=self.tris, material=self.material, roughness_scale=self.roughness_scale, metallic_scale=self.metallic_scale, ao_strength=self.ao_strength, plinth=self.plinth, plinth_height=self.plinth_height, plinth_color=self.plinth_color, base=self.base, level=self.level, align=self.align, yaw=self.yaw, size=self.size, protect=self.protect, protect_strength=self.protect_strength, texture=self.texture_res, views=self.views, strict=self.strict).validated()
 
     def shape_settings(self) -> ShapeSettings:
         return ShapeSettings(seed=self.seed, voxels=self.voxels)
 
     def request_key(self) -> str:
-        body = {k: v for k, v in asdict(self).items() if k not in ('out_dir', 'name', 'force')}
+        body = {k: v for k, v in asdict(self).items() if k not in ('out_dir', 'name', 'force', 'strict')}
         if self.image:
             body['image'] = hashlib.sha1(Path(self.image).read_bytes()).hexdigest()
         return hashlib.sha1(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
@@ -91,9 +92,16 @@ class AssetResult:
     def passed(self) -> bool:
         return bool(self.qa_report.get('passed'))
 
+    @property
+    def verdict(self) -> str:
+        return verdict_of(self.qa_report)
+
+    def usable(self, strict: bool) -> bool:
+        return self.passed or self.verdict == 'warn' and not strict
+
     def to_dict(self) -> dict:
         return {
-            'name': self.name, 'passed': self.passed, 'out_dir': str(self.out_dir), 'glb_path': str(self.glb_path),
+            'name': self.name, 'passed': self.passed, 'verdict': self.verdict, 'out_dir': str(self.out_dir), 'glb_path': str(self.glb_path),
             'preview_sheet': str(self.preview_sheet) if self.preview_sheet else None,
             'reference_image': str(self.reference_image) if self.reference_image else None,
             'textures': {k: str(v) for k, v in self.textures.items()}, 'views': {k: str(v) for k, v in self.views.items()},
@@ -143,6 +151,28 @@ def asset_folder(root: Path, name: str, key: str, fixed: bool) -> Path:
         except ValueError:
             return folder
     raise FoundryError(f'too many assets named {name} in {root}')
+
+
+def discard_unfinished(folder: Path, fresh: bool, written: list) -> bool:
+    folder = Path(folder)
+    if not folder.is_dir() or (folder / MANIFEST).is_file():
+        return False
+    if fresh:
+        shutil.rmtree(folder)
+        return True
+    for path in written:
+        path = Path(path)
+        if path.parent != folder:
+            continue
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
+    try:
+        folder.rmdir()
+    except OSError:
+        return False
+    return True
 
 
 class StageTracker:
@@ -273,13 +303,15 @@ class Foundry:
         if not options.force and (folder / MANIFEST).is_file():
             try:
                 saved = AssetResult.from_manifest(folder)
-                if saved.request_key == key and saved.glb_path.is_file() and saved.passed:
+                if saved.request_key == key and saved.glb_path.is_file() and saved.usable(options.strict):
                     for stage in STAGE_KEYS:
                         tracker.mark(stage, 'cached')
                     build.replay(saved.build)
                     return saved
             except (ValueError, KeyError, OSError):
                 pass
+        fresh = not folder.exists()
+        written = [folder / BUILD_FOLDER, *finish_outputs(folder, name)]
         folder.mkdir(parents=True, exist_ok=True)
         build.reset()
         try:
@@ -292,6 +324,7 @@ class Foundry:
                 tracker.mark('reference', 'skipped', 'image supplied')
                 source_image = Path(options.image)
             reference = folder / f'reference{source_image.suffix.lower() or ".png"}'
+            written.append(reference)
             shutil.copyfile(source_image, reference)
             build.add('reference', reference)
             tracker.enter('cutout')
@@ -310,6 +343,8 @@ class Foundry:
             build.add('final', done.glb)
         except Exception as problem:
             tracker.leave('failed', str(problem))
+            if not isinstance(problem, QualityError):
+                discard_unfinished(folder, fresh, written)
             raise
         result = AssetResult(
             name=name, out_dir=folder, glb_path=done.glb, preview_sheet=done.sheet, qa_report=done.card, textures=done.textures, views=done.views,

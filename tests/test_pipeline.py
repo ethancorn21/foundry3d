@@ -4,10 +4,10 @@ import pytest
 from PIL import Image
 
 from conftest import subject_picture
-from foundry3d.errors import ComfyError, FoundryError
+from foundry3d.errors import ComfyError, FinishError, FoundryError, QualityError
 from foundry3d.graphs import STAGE_KEYS
 from foundry3d.image_to_3d import isolate
-from foundry3d.pipeline import AssetResult, Foundry, slug
+from foundry3d.pipeline import MANIFEST, AssetResult, Foundry, GenerateOptions, discard_unfinished, slug
 from foundry3d.prompt_to_image import studio_prompt
 
 
@@ -131,3 +131,96 @@ def test_manifest_round_trips(ready):
     loaded = AssetResult.from_manifest(made.out_dir)
     assert loaded.glb_path == made.glb_path and loaded.request_key == made.request_key and loaded.settings['material'] == 'native'
     assert json.loads(json.dumps(loaded.to_dict()))['passed'] is True
+
+
+def test_best_effort_asset_reaches_the_library_marked_warn(torn, fake_comfy):
+    with Foundry(torn) as foundry:
+        made = foundry.generate(prompt='a pair of shoes')
+        sent = len(fake_comfy.prompts)
+        again = foundry.generate(prompt='a pair of shoes')
+        listed = foundry.history()
+    assert made.verdict == 'warn' and not made.passed and made.glb_path.is_file() and (made.out_dir / MANIFEST).is_file()
+    assert made.qa_report['openEdges'] == 4 and made.to_dict()['verdict'] == 'warn'
+    assert again.cached and len(fake_comfy.prompts) == sent
+    assert [(asset.name, asset.verdict) for asset in listed] == [('a-pair-of-shoes', 'warn')]
+
+
+def test_strict_refuses_what_best_effort_accepts_and_keeps_the_files(torn):
+    with Foundry(torn) as foundry:
+        with pytest.raises(QualityError, match='4 non-manifold edges'):
+            foundry.generate(prompt='a pair of shoes', strict=True)
+        folder = torn.output_dir / 'a-pair-of-shoes'
+        assert (folder / 'a-pair-of-shoes.glb').is_file() and not (folder / MANIFEST).is_file()
+        made = foundry.generate(prompt='a pair of shoes')
+        assert made.verdict == 'warn' and made.out_dir == folder
+        with pytest.raises(QualityError):
+            foundry.generate(prompt='a pair of shoes', strict=True)
+
+
+def test_strict_is_not_part_of_the_request_key():
+    assert GenerateOptions(prompt='x').request_key() == GenerateOptions(prompt='x', strict=True).request_key()
+    assert GenerateOptions(prompt='x').strict is False and GenerateOptions(prompt='x', strict=True).finish_settings().strict is True
+
+
+def test_old_manifests_without_a_verdict_still_read_pass_or_fail(ready):
+    with Foundry(ready) as foundry:
+        made = foundry.generate(prompt='a brass bell')
+    assert made.verdict == 'pass' and made.usable(strict=True)
+    failed = AssetResult.from_manifest(made.out_dir)
+    failed.qa_report = {'passed': False}
+    assert failed.verdict == 'fail' and not failed.usable(strict=False)
+
+
+def test_failed_finish_leaves_no_half_folder_behind(broken):
+    with Foundry(broken) as foundry:
+        with pytest.raises(FinishError, match='no closed mesh'):
+            foundry.generate(prompt='a doomed thing')
+    assert not (broken.output_dir / 'a-doomed-thing').exists() and list(broken.output_dir.iterdir()) == []
+
+
+def test_failed_finish_never_removes_what_it_did_not_write(broken):
+    folder = broken.output_dir / 'mine'
+    folder.mkdir(parents=True)
+    (folder / 'notes.txt').write_text('keep me')
+    (folder / 'sketches').mkdir()
+    with Foundry(broken) as foundry:
+        with pytest.raises(FinishError):
+            foundry.generate(prompt='a doomed thing', name='mine')
+    assert sorted(path.name for path in folder.iterdir()) == ['notes.txt', 'sketches']
+
+
+def test_failed_rerun_keeps_a_finished_asset(ready, monkeypatch):
+    import foundry3d.pipeline
+    from conftest import broken_finish
+    with Foundry(ready) as foundry:
+        made = foundry.generate(prompt='a brass bell')
+        monkeypatch.setattr(foundry3d.pipeline, 'finish_mesh', broken_finish)
+        with pytest.raises(FinishError):
+            foundry.generate(prompt='a brass bell', force=True)
+    assert made.glb_path.is_file() and (made.out_dir / MANIFEST).is_file()
+
+
+def test_discard_unfinished_is_guarded(tmp_path):
+    fresh = tmp_path / 'fresh'
+    (fresh / 'build').mkdir(parents=True)
+    (fresh / 'reference.png').write_bytes(b'x')
+    assert discard_unfinished(fresh, True, []) is True and not fresh.exists()
+    finished = tmp_path / 'finished'
+    finished.mkdir()
+    (finished / MANIFEST).write_text('{}')
+    assert discard_unfinished(finished, True, [finished / MANIFEST]) is False and (finished / MANIFEST).is_file()
+    shared = tmp_path / 'shared'
+    (shared / 'build').mkdir(parents=True)
+    (shared / 'reference.png').write_bytes(b'x')
+    (shared / 'theirs.txt').write_text('keep')
+    outside = tmp_path / 'outside.txt'
+    outside.write_text('keep')
+    nested = shared / 'deep' / 'file.txt'
+    nested.parent.mkdir()
+    nested.write_text('keep')
+    assert discard_unfinished(shared, False, [shared / 'build', shared / 'reference.png', outside, nested, tmp_path]) is False
+    assert sorted(path.name for path in shared.iterdir()) == ['deep', 'theirs.txt'] and outside.is_file() and nested.is_file()
+    emptied = tmp_path / 'emptied'
+    (emptied / 'build').mkdir(parents=True)
+    assert discard_unfinished(emptied, False, [emptied / 'build']) is True and not emptied.exists()
+    assert discard_unfinished(tmp_path / 'absent', True, []) is False and tmp_path.is_dir()

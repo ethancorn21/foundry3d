@@ -19,7 +19,7 @@ Use the MCP tools when the `foundry3d` server is connected. Otherwise use the CL
 | Materials and plinths | `list_material_presets()` | `foundry3d materials --json` |
 | Is the machine ready | `check_environment()` | `foundry3d doctor --json` |
 
-With `--json` the CLI prints exactly one JSON document on stdout. Exit code 0 is success, 1 is an error, 2 means the asset was built but failed the quality gate. On failure the document is `{"ok": false, "error": ..., "message": ...}`.
+With `--json` the CLI prints exactly one JSON document on stdout. Exit code 0 is success, 1 is an error. A mesh that could not be fully closed is still finished and returned with `"verdict": "warn"` and `"passed": false` (its open-edge count is in `qa_report.openEdges`); tell the user it is not watertight. Pass `--strict` (MCP: `strict: true`) to get exit code 2 and no asset instead. On failure the document is `{"ok": false, "error": ..., "message": ...}`.
 
 Set the tool or shell timeout to at least 15 minutes for a generation.
 

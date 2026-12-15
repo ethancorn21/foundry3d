@@ -88,8 +88,21 @@ def test_module_entry_point_and_help():
         assert command in done.stdout
 
 
-@pytest.mark.parametrize('flag', ['--out', '--tris', '--material', '--plinth', '--texture-res', '--seed', '--json', '--image'])
+@pytest.mark.parametrize('flag', ['--out', '--tris', '--material', '--plinth', '--texture-res', '--seed', '--json', '--image', '--strict'])
 def test_generate_documents_every_promised_flag(flag, capsys):
     with pytest.raises(SystemExit):
         main(['generate', '--help'])
     assert flag in capsys.readouterr().out
+
+
+def test_best_effort_is_the_default_and_prints_warn(torn, capsys, tmp_path):
+    code, out, err = run(['generate', 'a pair of shoes', '--out', str(tmp_path / 'lib')], torn, capsys)
+    assert code == 0 and 'WARN' in err and '4 non-manifold edges' in err and 'PASS' not in err
+    assert out.strip().splitlines()[0].endswith('a-pair-of-shoes.glb')
+    code, out, _ = run(['generate', 'a pair of shoes', '--out', str(tmp_path / 'lib'), '--json'], torn, capsys)
+    assert code == 0 and json.loads(out)['verdict'] == 'warn' and json.loads(out)['passed'] is False
+
+
+def test_strict_exits_2_on_the_quality_gate(torn, capsys, tmp_path):
+    code, out, err = run(['generate', 'a pair of shoes', '--out', str(tmp_path / 'lib'), '--strict', '--json'], torn, capsys)
+    assert code == 2 and json.loads(out)['quality_gate'] is True and '4 non-manifold edges' in json.loads(out)['message']

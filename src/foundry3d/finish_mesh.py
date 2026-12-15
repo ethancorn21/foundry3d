@@ -19,7 +19,9 @@ SCENE_SCRIPT = Path(__file__).parent / 'blender' / 'finish_scene.py'
 VIEW_NAMES = ('front', 'quarter', 'side', 'back', 'top', 'detail', 'base_contact')
 MINIMUM_BLENDER = (4, 2)
 SHEET_COLUMNS = 4
-SHEET_INK, SHEET_PAPER, SHEET_PASS, SHEET_FAIL = (232, 234, 238), (22, 24, 28), (110, 200, 140), (235, 110, 100)
+SHEET_INK, SHEET_PAPER = (232, 234, 238), (22, 24, 28)
+SHEET_VERDICTS = {'pass': ('PASS', (110, 200, 140)), 'warn': ('WARN', (230, 195, 92)), 'fail': ('FAIL', (235, 110, 100))}
+TEXTURE_TAILS = ('_basecolor.jpg', '_orm.png', '_normal.png')
 PROTECTIONS = ('thin', 'top', 'none')
 BASES = ('auto', 'keep', 'strip')
 RECIPE = 1
@@ -46,6 +48,7 @@ class FinishSettings:
     zoom: float = 2.2
     texture: int = 2048
     views: bool = True
+    strict: bool = False
 
     def validated(self) -> 'FinishSettings':
         resolve_material(self.material)
@@ -102,7 +105,7 @@ def scene_spec(settings: FinishSettings, raw: Path, name: str, out: Path, source
         'tris': settings.tris, 'material': material.name, 'plinth': settings.plinth, 'plinth_height': settings.plinth_height,
         'plinth_colour': parse_colour(settings.plinth_color), 'base': settings.base, 'level': settings.level, 'align': settings.align,
         'yaw': settings.yaw, 'size': settings.size, 'protect': settings.protect, 'protect_strength': settings.protect_strength if settings.protect != 'none' else 0.0,
-        'focus': settings.focus, 'zoom': settings.zoom, 'texture': settings.texture, 'ao_strength': settings.ao_strength,
+        'focus': settings.focus, 'zoom': settings.zoom, 'texture': settings.texture, 'ao_strength': settings.ao_strength, 'strict': settings.strict,
         'look': {'tint': material.tint, 'tint_strength': material.tint_strength, 'roughness': material.roughness, 'roughness_mix': material.roughness_mix, 'metallic': material.metallic, 'roughness_scale': settings.roughness_scale, 'metallic_scale': settings.metallic_scale},
     }
 
@@ -132,13 +135,13 @@ def contact_sheet(views: dict, card: dict, target: Path, reference: Path | None 
         thumb = Image.open(reference).convert('RGB')
         thumb.thumbnail((side // 3, side // 3))
         sheet.paste(thumb, (left + side - pad - thumb.size[0], top + pad))
-    passed = card.get('passed')
-    draw.text((left + pad, top + pad), 'PASS' if passed else 'FAIL', fill=SHEET_PASS if passed else SHEET_FAIL, font=label_font(max(20, side // 12)))
+    word, tint = SHEET_VERDICTS[verdict_of(card)]
+    draw.text((left + pad, top + pad), word, fill=tint, font=label_font(max(20, side // 12)))
     rows_text = [
         card.get('name', ''),
         f"{card.get('triangles', 0):,} triangles of {card.get('triangleBudget', 0):,}",
         f"{card.get('solids')} closed solid(s)",
-        f"{card.get('nonManifoldEdges')} non-manifold edges",
+        f"{open_edges_of(card)} non-manifold edges",
         f"{card.get('insideOutSolids')} inside-out solids",
         'size ' + ' x '.join(f'{v:.3f}' for v in card.get('size', [])),
         f"z min {card.get('zMin', 0):.3f}",
@@ -149,6 +152,23 @@ def contact_sheet(views: dict, card: dict, target: Path, reference: Path | None 
         draw.text((left + pad, top + pad + side // 7 + k * line), text, fill=SHEET_INK, font=small)
     sheet.save(target, quality=90)
     return target
+
+
+def verdict_of(card: dict) -> str:
+    return card.get('verdict') or ('pass' if card.get('passed') else 'fail')
+
+
+def open_edges_of(card: dict) -> int:
+    return max(card.get('openEdges') or 0, card.get('nonManifoldEdges') or 0, (card.get('inspection') or {}).get('nonManifoldEdges') or 0)
+
+
+def judged(passed: bool, strict: bool) -> str:
+    return 'pass' if passed else 'fail' if strict else 'warn'
+
+
+def finish_outputs(out: Path, name: str) -> list[Path]:
+    out = Path(out)
+    return [out / f'{name}.glb', out / f'{name}.json', out / f'{name}_sheet.jpg', out / 'views', *(out / f'{name}{tail}' for tail in TEXTURE_TAILS)]
 
 
 def finish_mesh(config: Config, raw: Path, name: str, out: Path, settings: FinishSettings = FinishSettings(), source: str = '', reference: Path | None = None, log=None) -> FinishResult:
@@ -184,10 +204,13 @@ def finish_mesh(config: Config, raw: Path, name: str, out: Path, settings: Finis
     card['inspection'] = {key: inspection[key] for key in ('passed', 'problems', 'triangles', 'vertices', 'solids', 'nonManifoldEdges', 'insideOutSolids', 'misorientedEdges', 'degenerateTriangles', 'foldedFaces', 'zMin', 'size', 'vramEstimateMB', 'fileBytes')}
     card['problems'] = card['problems'] + [f'exported file: {text}' for text in inspection['problems']]
     card['passed'] = card['passed'] and inspection['passed']
+    card['strict'] = settings.strict
+    card['openEdges'] = open_edges_of(card)
+    card['verdict'] = judged(card['passed'], settings.strict)
     views = {view: views_dir / f'{name}_{view}.jpg' for view in VIEW_NAMES if views_dir and (views_dir / f'{name}_{view}.jpg').is_file()}
     sheet = contact_sheet(views, card, out / f'{name}_sheet.jpg', reference) if views else None
     card_path.write_text(json.dumps(card, indent=1))
     result = FinishResult(glb, card, {kind: out / filename for kind, filename in card['textures'].items()}, views, sheet, inspection, time.time() - started, said)
-    if not card['passed']:
+    if card['verdict'] == 'fail':
         raise QualityError(f"{name} failed the quality gate: {'; '.join(card['problems'])}. Files were kept in {out} for inspection.")
     return result

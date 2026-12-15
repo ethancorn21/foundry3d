@@ -17,8 +17,9 @@ const SWATCHES = { native: 'conic-gradient(#c96f4a, #d9b25f, #6f9c6a, #5d7fb5, #
 const MARKS = { done: '✓', cached: '✓', failed: '×', skipped: '–' };
 const FINISHED = ['done', 'failed'];
 const REPLAY_DWELL = 0.9;
+const VERDICTS = { pass: 'QUALITY GATE PASSED', warn: 'WARN · FINISHED BEST EFFORT', fail: 'QUALITY GATE FAILED' };
 const state = { source: 'prompt', material: 'native', plinth: 'none', upload: null, job: null, current: null, timer: null, assets: [], stages: [], asset: null, fed: 0, watching: false, building: false };
-const status = { viewer: 'idle', errors: [], warnings: [], build: 'idle', stage: null, stages: [] };
+const status = { viewer: 'idle', errors: [], warnings: [], build: 'idle', stage: null, stages: [], alert: null, verdict: null };
 window.foundry3d = status;
 window.addEventListener('error', (event) => status.errors.push(String(event.message)));
 window.addEventListener('unhandledrejection', (event) => status.errors.push(String(event.reason?.message || event.reason)));
@@ -52,6 +53,51 @@ function staged(entry) {
 }
 
 const materializer = viewer ? new Materializer(viewer, staged) : null;
+
+function verdictOf(asset) {
+  return asset.verdict || (asset.passed ? 'pass' : 'fail');
+}
+
+function openEdges(asset) {
+  return asset.openEdges ?? asset.nonManifoldEdges ?? 0;
+}
+
+function shortVerdict(asset) {
+  const verdict = verdictOf(asset);
+  if (verdict === 'pass') return 'PASS';
+  const open = openEdges(asset);
+  return `${verdict.toUpperCase()}${open ? ` · ${open.toLocaleString()} open edge${open === 1 ? '' : 's'}` : ''}`;
+}
+
+function notice(asset) {
+  const verdict = asset ? verdictOf(asset) : 'pass';
+  status.verdict = asset ? verdict : null;
+  $('notice').hidden = verdict === 'pass';
+  $('notice').className = `notice ${verdict}`;
+  if (verdict === 'pass') return;
+  const open = openEdges(asset);
+  const what = open ? `${open.toLocaleString()} open edge${open === 1 ? '' : 's'} left` : (asset.problems || [])[0] || 'see Bounds + QA';
+  $('notice').textContent = verdict === 'warn' ? `WARN · finished best effort, not watertight: ${what}` : `FAIL · ${what}`;
+}
+
+function failedStage(job) {
+  const index = job.stages.findIndex((stage) => stage.status === 'failed');
+  return index < 0 ? '' : ` at stage ${index + 1}/${job.stages.length} · ${job.stages[index].title}`;
+}
+
+function alertJob(job) {
+  status.alert = job ? job.id : null;
+  $('alert').hidden = !job;
+  if (!job) return;
+  const lines = String(job.error || 'unknown error').split('\n').map((line) => line.trim()).filter(Boolean);
+  $('alert-title').textContent = `Generation failed${failedStage(job)}`;
+  $('alert-text').textContent = `“${job.label}” was not added to the history. ${lines[lines.length - 1]}`;
+  $('alert-detail').textContent = job.error || '';
+  $('alert-close').onclick = () => {
+    memory.setItem('foundry3d.dismissed', job.id);
+    alertJob(null);
+  };
+}
 
 function settle(asset, measured) {
   $('empty').hidden = true;
@@ -134,6 +180,7 @@ async function finish(job) {
   const measured = built && !materializer.active ? materializer.measured : null;
   $('stage-note').textContent = '';
   if (job.asset) return show(job.asset.name, measured);
+  if (job.status === 'failed') alertJob(job);
   if (built) materializer.cancel();
   badge(null);
   if (state.current) {
@@ -280,11 +327,11 @@ function overlay(asset, measured) {
   const clean = (count) => (count === 0 ? 'good' : 'bad');
   const size = asset.size || [];
   $('overlay').replaceChildren(
-    element('div', { className: `verdict ${asset.passed ? 'pass' : 'fail'}`, textContent: asset.passed ? 'QUALITY GATE PASSED' : 'QUALITY GATE FAILED' }),
+    element('div', { className: `verdict ${verdictOf(asset)}`, textContent: VERDICTS[verdictOf(asset)] }),
     element('dl', {}, [
       ...row('triangles', Number(asset.triangles ?? measured?.triangles ?? 0).toLocaleString()),
       ...row('closed solids', String(asset.solids ?? '?')),
-      ...row('non-manifold edges', String(asset.nonManifoldEdges ?? '?'), clean(asset.nonManifoldEdges)),
+      ...row('non-manifold edges', String(openEdges(asset)), clean(openEdges(asset))),
       ...row('inside-out solids', String(asset.insideOutSolids ?? '?'), clean(asset.insideOutSolids)),
       ...row('size x y z (m)', size.map((value) => value.toFixed(3)).join(' × ')),
       ...row('z min', (asset.zMin ?? 0).toFixed(3), Math.abs(asset.zMin ?? 0) < 1e-5 ? 'good' : 'bad'),
@@ -292,7 +339,8 @@ function overlay(asset, measured) {
       ...row('textures', `${asset.textureSize} px`),
       ...(asset.vram ? row('VRAM estimate', `${asset.vram.total} MB`) : []),
     ]),
-    ...[...(asset.problems || []), ...(asset.warnings || [])].map((text) => element('div', { className: 'bad', textContent: text })),
+    ...(asset.problems || []).map((text) => element('div', { className: verdictOf(asset) === 'warn' ? 'note' : 'bad', textContent: text })),
+    ...(asset.warnings || []).map((text) => element('div', { className: 'note', textContent: text })),
   );
 }
 
@@ -322,6 +370,7 @@ async function show(name, adopted = null) {
     return button;
   }));
   overlay(asset, null);
+  notice(asset);
   renderPipeline(asset);
   if (!viewer) return;
   if (adopted) return settle(asset, adopted);
@@ -356,7 +405,7 @@ async function refreshHistory() {
       element('span', {}, [
         element('b', { textContent: asset.name }),
         element('small', { textContent: `${Number(asset.triangles || 0).toLocaleString()} tris · ${asset.material}${asset.plinth !== 'none' ? ` · ${asset.plinth}` : ''}` }),
-        element('small', { className: `badge ${asset.passed ? 'pass' : 'fail'}`, textContent: asset.passed ? 'PASS' : 'FAIL' }),
+        element('small', { className: `badge ${verdictOf(asset)}`, textContent: shortVerdict(asset) }),
       ]),
     ]);
     card.dataset.name = asset.name;
@@ -379,6 +428,7 @@ async function submit(event) {
     return;
   }
   $('form-note').textContent = '';
+  alertJob(null);
   $('go').disabled = true;
   $('go').textContent = 'Working…';
   try {
@@ -428,7 +478,9 @@ async function start() {
   });
   const jobs = await api('/api/jobs');
   const live = jobs.jobs.find((job) => job.status === 'running' || job.status === 'queued');
+  const last = jobs.jobs[0];
   if (live) watch(live);
+  else if (last?.status === 'failed' && memory.getItem('foundry3d.dismissed') !== last.id) alertJob(last);
 }
 
 $('tab-prompt').addEventListener('click', () => setSource('prompt'));

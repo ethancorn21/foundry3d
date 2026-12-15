@@ -12,7 +12,7 @@ from .setup_models import doctor
 
 PROTOCOLS = ('2025-06-18', '2025-03-26', '2024-11-05')
 SERVER = {'name': 'foundry3d', 'version': '0.1.0'}
-REVIEW = 'Open preview_sheet (a 7-view image: front, quarter, side, back, top, detail, base_contact) and look at it before accepting this asset. qa_report.passed only proves the mesh is closed, grounded and within budget; it cannot tell you whether the object looks right.'
+REVIEW = 'Open preview_sheet (a 7-view image: front, quarter, side, back, top, detail, base_contact) and look at it before accepting this asset. qa_report.passed only proves the mesh is closed, grounded and within budget; it cannot tell you whether the object looks right. A verdict of "warn" means the mesh was finished best-effort and is not watertight: qa_report.problems lists what is left.'
 INSTRUCTIONS = 'foundry3d turns a text prompt or a picture of one object into a game-ready .glb with baked PBR textures on local hardware. A generation takes several minutes. Call check_environment first if a generation fails. After every generation, view the returned preview_sheet image before accepting the asset.'
 
 FINISH_PROPERTIES = {
@@ -33,6 +33,7 @@ FINISH_PROPERTIES = {
     'ao_strength': {'type': 'number', 'default': 0.5, 'minimum': 0, 'maximum': 1},
     'yaw': {'type': 'number', 'default': 0.0, 'description': 'Turn the object about the vertical axis, in degrees.'},
     'force': {'type': 'boolean', 'default': False, 'description': 'Ignore cached pictures, meshes and assets.'},
+    'strict': {'type': 'boolean', 'default': False, 'description': 'Fail instead of returning a best-effort asset when the mesh cannot be fully closed. Without it such an asset is returned with verdict "warn" and its open-edge count in qa_report.'},
 }
 RESULT_NOTE = ' Returns glb_path, preview_sheet, textures, views, qa_report and timings.'
 TOOLS = [
