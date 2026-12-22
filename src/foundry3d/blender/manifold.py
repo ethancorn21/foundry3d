@@ -7,6 +7,8 @@ SOLID_SHARE = 0.05
 FLAT = 1e-12
 FOLD, FOLD_PASSES, FOLD_REACH = -0.2, 6, 3
 SHATTERED = 8
+FOLD_ALLOWANCE, FOLD_SHARE = 25, 0.0025
+WATERTIGHT_TRIES = 2
 
 
 def edge_key(a, b):
@@ -389,3 +391,11 @@ def defects(report, budget, sound, whole=1):
 
 def closed(report, budget, sound, whole=1):
     return defects(report, budget, sound, whole)[:2] == (0, 0)
+
+
+def tolerable(report, budget):
+    return report['foldedFaces'] <= max(FOLD_ALLOWANCE, int(budget * FOLD_SHARE))
+
+
+def settled(report, budget, sound, whole=1):
+    return closed(report, budget, sound, whole) and tolerable(report, budget)

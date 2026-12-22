@@ -3,19 +3,23 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import re
 import shlex
+import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .config import REMOTE_KEYS, REMOTE_PORT, Config, default_config_path, find_config_file, render_toml, split_config_table, write_config_file
+from .config import REMOTE_KEYS, REMOTE_PORT, Config, comfy_root, default_config_path, detect_comfyui, detect_python, find_config_file, render_toml, split_config_table, write_config_file
 from .errors import FoundryError
-from .setup_models import pick_best_gpu
+from .setup_models import local_gpus, pick_best_gpu
 
 SSH_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10')
 TUNNEL_OPTIONS = ('-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3')
@@ -30,6 +34,30 @@ PROXY_TIMEOUT = 120
 FORWARDED_REQUEST_HEADERS = ('Content-Type', 'Accept', 'Last-Event-ID')
 FORWARDED_RESPONSE_HEADERS = ('Content-Type', 'Content-Length', 'Content-Disposition', 'Cache-Control', 'X-Content-Type-Options', 'X-Accel-Buffering', 'Location')
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+LOCAL, SSH, URL, COMFY = 'local', 'ssh', 'url', 'comfy'
+SSH_TARGET = re.compile(r'^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9][A-Za-z0-9._-]*$')
+KNOCK_TIMEOUT = 5.0
+READY_TIMEOUT = 2.0
+CARD_KEYS = ('index', 'name', 'total_gb', 'free_gb')
+PLAIN_PROBLEMS = (
+    ('over SSH within', '{target} did not answer. Check that it is switched on and reachable from here.'),
+    ('over SSH:', 'Could not log in to {target} over SSH. Make sure it accepts your SSH key without a password prompt.'),
+    ('`ssh` client is not installed', 'SSH is not installed on this machine.'),
+    ('probing', 'Could not check {target}. Make sure Python 3 is installed there.'),
+    ('foundry3d is not installed on', 'foundry3d is not installed on {target}. Install it there, then connect again.'),
+    ('is taken by something', 'That port on {target} is used by something else.'),
+    ('holds port', 'Another foundry3d studio already holds that port on {target}. Stop it there, then connect again.'),
+    ('did not come up within', 'The studio on {target} did not start. Check it on that machine, then try again.'),
+    ('tunnel', 'Could not open a private connection to {target}. Try again.'),
+    ('refused the pairing code', 'That pairing code is wrong or has expired. Get a fresh one on your GPU machine.'),
+    ('not accepting pairing', 'That machine is not accepting pairing codes. Start foundry3d there with --pair.'),
+    ('is not a URL', 'That address is not valid.'),
+    ('could not reach', 'Could not reach that address.'),
+    ('did not answer like', 'That address is not a foundry3d studio.'),
+    ('did not hand out', 'That address is not a foundry3d studio.'),
+    ('to the pairing request', 'That address is not a foundry3d studio.'),
+)
+UNLINKED = {'remote_host': None, 'remote_port': REMOTE_PORT, 'remote_dir': None, 'remote_bin': None, 'remote_url': None, 'remote_token': None}
 
 PROBE = r"""
 import glob, json, os, re, shutil, socket, subprocess, sys, urllib.error, urllib.request
@@ -410,47 +438,329 @@ def say(text: str, stream=None):
     print(text, file=stream or sys.stderr, flush=True)
 
 
-def serve_via_ssh(config: Config, local_host: str = '127.0.0.1', local_port: int = REMOTE_PORT, runner=None, popen=None, wait: float = TUNNEL_WAIT, sleep=time.sleep) -> int:
-    runner = runner or subprocess.run
-    popen = popen or subprocess.Popen
+def free_port(host: str = '127.0.0.1') -> int:
+    with contextlib.closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)) as probe:
+        probe.bind((host, 0))
+        return probe.getsockname()[1]
+
+
+def stop_tunnel(tunnel) -> None:
+    if tunnel is None or tunnel.poll() is not None:
+        return
+    tunnel.terminate()
+    try:
+        tunnel.wait(5)
+    except subprocess.TimeoutExpired:
+        tunnel.kill()
+
+
+def knock(url: str, opener=urllib.request.urlopen, token: str | None = None, timeout: float = KNOCK_TIMEOUT):
+    headers = {'Authorization': f'Bearer {token}'} if token else {}
+    try:
+        with opener(urllib.request.Request(url, headers=headers), timeout=timeout) as response:
+            return json.loads(response.read() or b'{}')
+    except urllib.error.HTTPError as refusal:
+        refusal.close()
+        return refusal.code
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+
+
+def foundry_answer(reply) -> bool:
+    return isinstance(reply, dict) and 'materials' in reply
+
+
+def gpu_server_answer(reply) -> bool:
+    return isinstance(reply, dict) and ('system' in reply or 'devices' in reply)
+
+
+def plain_problem(problem: Exception, target: str) -> str:
+    text = str(problem)
+    for marker, message in PLAIN_PROBLEMS:
+        if marker in text:
+            return message.format(target=target)
+    first = text.strip().splitlines()[0] if text.strip() else 'Could not connect.'
+    return first[:200]
+
+
+def detected_install(config: Config) -> dict:
+    if config.comfyui_dir:
+        return {}
+    found = detect_comfyui()
+    if not found:
+        return {}
+    return {'comfyui_dir': found, 'comfyui_python': config.comfyui_python or detect_python(found), 'models_dir': config.models_dir or found / 'models'}
+
+
+def card_label(card: dict | None) -> str | None:
+    return f"{card['name']} ({card['total_gb']} GB)" if card and card.get('name') else None
+
+
+def plain_cards(cards) -> list[dict]:
+    return [{key: card.get(key) for key in CARD_KEYS} for card in cards or [] if isinstance(card, dict)]
+
+
+def chosen_card(cards, index) -> dict | None:
+    picked = next((card for card in cards or [] if str(card.get('index')) == str(index)), None) if index not in (None, '', 'auto') else None
+    return picked or pick_best_gpu(cards)
+
+
+def device_label(stats) -> str | None:
+    devices = stats.get('devices') if isinstance(stats, dict) else None
+    first = devices[0] if isinstance(devices, list) and devices and isinstance(devices[0], dict) else {}
+    name = re.sub(r'^[A-Za-z]+:\d+\s+', '', str(first.get('name') or '').split(' : ')[0].strip())
+    total = first.get('vram_total')
+    if not name:
+        return None
+    return f'{name} ({round(total / 2 ** 30, 1)} GB)' if isinstance(total, (int, float)) and total > 0 else name
+
+
+def url_port(url: str | None, fallback: int = REMOTE_PORT) -> int:
+    parsed = urllib.parse.urlparse(url or '')
+    with contextlib.suppress(ValueError):
+        if parsed.port:
+            return parsed.port
+    return {'http': 80, 'https': 443}.get(parsed.scheme, fallback)
+
+
+def studio_ready(config: Config, cards) -> bool:
+    installed = bool(config.comfyui_dir) and comfy_root(Path(config.comfyui_dir)) is not None
+    finisher = bool(config.blender) and Path(config.blender).is_file()
+    return bool(cards) and installed and finisher
+
+
+def send_problem(handler, status: int, message: str) -> None:
+    body = json.dumps({'error': message}).encode()
+    handler.send_response(status)
+    handler.send_header('Content-Type', 'application/json')
+    handler.send_header('Content-Length', str(len(body)))
+    handler.send_header('Cache-Control', 'no-store')
+    handler.end_headers()
+    if handler.command != 'HEAD':
+        handler.wfile.write(body)
+
+
+def relay_response(handler, response) -> None:
+    handler.send_response(getattr(response, 'status', None) or response.getcode())
+    for name in FORWARDED_RESPONSE_HEADERS:
+        value = response.headers.get(name)
+        if value:
+            handler.send_header(name, value)
+    handler.end_headers()
+    if handler.command == 'HEAD':
+        return
+    read = getattr(response, 'read1', None) or response.read
+    try:
+        while True:
+            chunk = read(CHUNK)
+            if not chunk:
+                return
+            handler.wfile.write(chunk)
+            handler.wfile.flush()
+    except OSError:
+        return
+
+
+def relay_request(handler, upstream: str, token: str | None, opener=urllib.request.urlopen, label: str | None = None) -> None:
+    length = int(handler.headers.get('Content-Length') or 0)
+    body = handler.rfile.read(length) if length > 0 else (b'' if handler.command == 'POST' else None)
+    headers = {name: handler.headers[name] for name in FORWARDED_REQUEST_HEADERS if handler.headers.get(name)}
+    if token:
+        headers['Authorization'] = f'Bearer {token}'
+    request = urllib.request.Request(str(upstream).rstrip('/') + handler.path, data=body, headers=headers, method=handler.command)
+    try:
+        response = opener(request, timeout=PROXY_TIMEOUT)
+    except urllib.error.HTTPError as refusal:
+        response = refusal
+    except (urllib.error.URLError, OSError) as problem:
+        return send_problem(handler, 502, f'the GPU machine at {label or upstream} did not answer: {getattr(problem, "reason", problem)}')
+    with contextlib.closing(response):
+        relay_response(handler, response)
+
+
+class RemoteBridge:
+    def __init__(self, config: Config | None = None, config_path: Path | None = None, runner=None, popen=None, opener=urllib.request.urlopen, sleep=time.sleep, wait: float = TUNNEL_WAIT, gpus=None):
+        self.config = config or Config(sources={})
+        self.config_path = config_path
+        self.runner, self.popen, self.opener, self.sleep, self.wait = runner, popen, opener, sleep, wait
+        self.list_gpus = gpus or local_gpus
+        self.studio = None
+        self.lock = threading.Lock()
+        self.switching = threading.RLock()
+        self.tunnel = None
+        self.mode, self.upstream, self.target = LOCAL, None, None
+        self.remote_port, self.hostname, self.active_gpu = REMOTE_PORT, None, None
+        if self.config.comfy_url:
+            self.mode, self.target, self.remote_port = COMFY, self.config.comfy_url, url_port(self.config.comfy_url)
+
+    @property
+    def upstream_url(self) -> str | None:
+        link = self.upstream
+        return link[0] if link else None
+
+    @property
+    def token(self) -> str | None:
+        link = self.upstream
+        return link[1] if link else None
+
+    def attach(self, studio) -> None:
+        with self.lock:
+            self.studio = studio
+            studio.config = self.config
+
+    def retune(self, changes: dict) -> None:
+        self.config = replace(self.config, **changes)
+        if self.studio is not None:
+            self.studio.config = self.config
+
+    def swap(self, mode: str, upstream=None, target=None, port: int = REMOTE_PORT, tunnel=None, hostname=None, active_gpu=None, changes: dict | None = None) -> None:
+        with self.lock:
+            stale, self.tunnel = self.tunnel, tunnel
+            self.mode, self.upstream, self.target, self.remote_port = mode, upstream, target, port
+            self.hostname, self.active_gpu = hostname, active_gpu
+            if changes:
+                self.retune(changes)
+        if stale is not tunnel:
+            stop_tunnel(stale)
+
+    def adopt_url(self, url: str, token: str | None = None, hostname: str | None = None, active_gpu: str | None = None, changes: dict | None = None) -> None:
+        base = str(url).rstrip('/')
+        self.swap(URL, (base, token), base, url_port(base), hostname=hostname or urllib.parse.urlparse(base).hostname, active_gpu=active_gpu, changes=changes)
+
+    def connect_url(self, url: str, code: str | None = None, config_path: Path | None = None, opener=None, port: int = REMOTE_PORT) -> dict:
+        opener = opener or self.opener
+        path = config_path or self.config_path
+        with self.switching:
+            if code and str(code).strip():
+                paired = pair_direct(url, code, opener, port)
+                write_config_file({'remote_url': paired['url'], 'remote_token': paired['token']}, path, remove=REMOTE_KEYS)
+                self.adopt_url(paired['url'], paired['token'], paired.get('hostname'), paired.get('gpu'), {**UNLINKED, 'remote_url': paired['url'], 'remote_token': paired['token']})
+                return self.status()
+            base = normalize_url(url, port)
+            answer = knock(f'{base}/api/presets', opener)
+            if answer in (401, 403):
+                raise FoundryError('Enter the pairing code shown on your GPU machine.')
+            if foundry_answer(answer):
+                write_config_file({'remote_url': base}, path, remove=REMOTE_KEYS)
+                self.adopt_url(base, changes={**UNLINKED, 'remote_url': base})
+                return self.status()
+            stats = knock(f'{base}/system_stats', opener)
+            if gpu_server_answer(stats):
+                write_config_file({'comfy_url': base}, path, remove=REMOTE_KEYS)
+                hostname = urllib.parse.urlparse(base).hostname
+                self.swap(COMFY, None, base, url_port(base), hostname=hostname, active_gpu=device_label(stats), changes={**UNLINKED, 'comfy_url': base})
+                return self.status()
+            raise FoundryError('Could not reach a foundry3d or GPU server at that address.')
+
+    def open_tunnel(self, host: str, port: int, popen=None):
+        popen = popen or self.popen or subprocess.Popen
+        local = free_port()
+        command = ['ssh', '-N', *TUNNEL_OPTIONS, '-L', f'127.0.0.1:{local}:127.0.0.1:{port}', host]
+        try:
+            tunnel = popen(command, stdin=subprocess.DEVNULL)
+        except FileNotFoundError:
+            raise FoundryError('the `ssh` client is not installed on this machine') from None
+        deadline = time.monotonic() + self.wait
+        while not port_serving_foundry('127.0.0.1', local):
+            if tunnel.poll() is not None:
+                raise FoundryError(f'the SSH tunnel to {host} closed (exit {tunnel.returncode}); check that `ssh {host}` logs in without a prompt')
+            if time.monotonic() > deadline:
+                stop_tunnel(tunnel)
+                raise FoundryError(f'the studio on {host} did not answer through the tunnel within {self.wait:.0f}s')
+            self.sleep(0.2)
+        return tunnel, local
+
+    def adopt_ssh(self, host: str, port: int, probe: dict, gpu=None, popen=None, changes: dict | None = None) -> None:
+        tunnel, local = self.open_tunnel(host, port, popen)
+        settings = split_config_table(probe.get('config') or {})[0]
+        card = chosen_card(probe.get('gpus'), gpu if gpu is not None else settings.get('gpu'))
+        self.swap(SSH, (f'http://127.0.0.1:{local}', None), host, port, tunnel, probe.get('hostname'), card_label(card), changes)
+
+    def resume_ssh(self, host: str, port: int = REMOTE_PORT, popen=None, log=None) -> None:
+        with self.switching:
+            probe = probe_ssh(host, port, self.runner)
+            if not probe.get('server_up'):
+                (log or (lambda text: None))(f'starting the studio on {host}')
+                ensure_remote_server(host, probe, port, runner=self.runner)
+            self.adopt_ssh(host, port, probe, popen=popen)
+
+    def connect_ssh(self, host: str, port: int = REMOTE_PORT, gpu=None, config_path: Path | None = None, runner=None, popen=None) -> dict:
+        host = str(host or '').strip()
+        if not SSH_TARGET.match(host):
+            raise FoundryError('That does not look like an SSH host. Use a name such as gpu-box or user@192.168.1.50.')
+        with self.switching:
+            linked = link_ssh(host, port=port, gpu=gpu, config_path=config_path or self.config_path, runner=runner or self.runner)
+            probe = linked['probe']
+            changes = {**UNLINKED, 'remote_host': host, 'remote_port': port, 'remote_dir': probe.get('foundry3d_root'), 'remote_bin': probe.get('foundry3d_bin')}
+            self.adopt_ssh(host, port, probe, linked['server'].get('gpu') or gpu, popen, changes)
+            return self.status()
+
+    def connect_remote(self, target: str, code: str | None = None, port: int = REMOTE_PORT, config_path: Path | None = None, opener=None, runner=None, popen=None) -> dict:
+        text = str(target or '').strip()
+        if not text:
+            raise FoundryError('Enter the address of your GPU machine.')
+        try:
+            if (code and str(code).strip()) or text.startswith(('http://', 'https://')) or ':' in text:
+                return self.connect_url(text, code, config_path, opener, port)
+            return self.connect_ssh(text, port, None, config_path, runner, popen)
+        except FoundryError as problem:
+            raise FoundryError(plain_problem(problem, text)) from problem
+
+    def set_local(self, gpu=None, config_path: Path | None = None) -> dict:
+        choice = None if gpu in (None, '', 'auto') else str(gpu).strip()
+        if choice is not None and not choice.isdigit():
+            raise FoundryError('Pick a GPU from the list.')
+        with self.switching:
+            write_config_file({'gpu': choice}, config_path or self.config_path, remove=(*REMOTE_KEYS, 'comfy_url', 'gpu'))
+            self.swap(LOCAL, changes={**UNLINKED, 'comfy_url': None, 'gpu': choice, **detected_install(replace(self.config, comfy_url=None))})
+            return self.status()
+
+    def status(self) -> dict:
+        with self.lock:
+            mode, upstream, target, port, tunnel = self.mode, self.upstream, self.target, self.remote_port, self.tunnel
+            hostname, active, config = self.hostname, self.active_gpu, self.config
+        cards = plain_cards(self.list_gpus())
+        chosen = 'auto' if config.gpu in (None, '', 'auto') else str(config.gpu)
+        if mode == LOCAL:
+            ready = studio_ready(config, cards)
+            hostname, active = socket.gethostname(), card_label(chosen_card(cards, chosen))
+        elif mode == COMFY:
+            stats = knock(f'{target}/system_stats', self.opener, timeout=READY_TIMEOUT)
+            ready, active = gpu_server_answer(stats), device_label(stats) or active
+            hostname = hostname or urllib.parse.urlparse(target).hostname
+        else:
+            alive = tunnel is None or tunnel.poll() is None
+            ready = bool(upstream) and alive and foundry_answer(knock(f'{upstream[0]}/api/presets', self.opener, upstream[1], READY_TIMEOUT))
+        return {
+            'mode': mode, 'ready': bool(ready), 'target': target, 'port': port, 'gpu': chosen, 'gpus': cards,
+            'active_gpu': active, 'hostname': hostname, 'can_disconnect': mode != LOCAL,
+        }
+
+    def close(self) -> None:
+        with self.lock:
+            stale, self.tunnel = self.tunnel, None
+            if self.mode == SSH:
+                self.upstream = None
+        stop_tunnel(stale)
+
+
+def studio_server():
+    from .web.server import serve
+    return serve
+
+
+def serve_via_ssh(config: Config, local_host: str = '127.0.0.1', local_port: int = REMOTE_PORT, runner=None, popen=None, wait: float = TUNNEL_WAIT, sleep=time.sleep, serve=None) -> int:
     host, remote_port = config.remote_host, config.remote_port
     shown = f'http://{http_host(connect_host(local_host))}:{local_port}'
     if port_serving_foundry(local_host, local_port):
         say(f'foundry3d  {shown}  is already live (via {host})')
         return 0
-    probe = probe_ssh(host, remote_port, runner)
-    if not probe.get('server_up'):
-        say(f'starting the studio on {host}')
-        ensure_remote_server(host, probe, remote_port, runner=runner)
-    command = ['ssh', '-N', *TUNNEL_OPTIONS, '-L', f'{local_host}:{local_port}:127.0.0.1:{remote_port}', host]
+    bridge = RemoteBridge(config, runner=runner or subprocess.run, popen=popen, sleep=sleep, wait=wait)
     try:
-        tunnel = popen(command, stdin=subprocess.DEVNULL)
-    except FileNotFoundError:
-        raise FoundryError('the `ssh` client is not installed on this machine') from None
-    try:
-        deadline = time.monotonic() + wait
-        while not port_serving_foundry(local_host, local_port):
-            if tunnel.poll() is not None:
-                raise FoundryError(f'the SSH tunnel to {host} closed (exit {tunnel.returncode}); is {local_host}:{local_port} already taken here? Try --port.')
-            if time.monotonic() > deadline:
-                raise FoundryError(f'the studio on {host} did not answer through the tunnel within {wait:.0f}s')
-            sleep(0.2)
-        say(f'foundry3d  {shown}  (linked to {host})')
-        try:
-            code = tunnel.wait()
-        except KeyboardInterrupt:
-            return 0
-        if code not in (0, None):
-            say(f'the SSH tunnel to {host} closed (exit {code})')
-            return 1
-        return 0
+        bridge.resume_ssh(host, remote_port, log=say)
+        return (serve or studio_server())(config, local_host, local_port, bridge=bridge, banner=f'foundry3d  {shown}  (linked to {host})')
     finally:
-        if tunnel.poll() is None:
-            tunnel.terminate()
-            try:
-                tunnel.wait(5)
-            except subprocess.TimeoutExpired:
-                tunnel.kill()
+        bridge.close()
 
 
 def make_proxy_server(remote_url: str, token: str | None, host: str = '127.0.0.1', port: int = REMOTE_PORT, opener=urllib.request.urlopen) -> ThreadingHTTPServer:
@@ -462,55 +772,12 @@ def make_proxy_server(remote_url: str, token: str | None, host: str = '127.0.0.1
         def log_message(self, pattern, *args):
             return
 
-        def send_problem(self, status: int, message: str):
-            body = json.dumps({'error': message}).encode()
-            self.send_response(status)
-            self.send_header('Content-Type', 'application/json')
-            self.send_header('Content-Length', str(len(body)))
-            self.send_header('Cache-Control', 'no-store')
-            self.end_headers()
-            if self.command != 'HEAD':
-                self.wfile.write(body)
-
         def forward(self):
             if self.command == 'POST':
                 origin = self.headers.get('Origin')
                 if origin and urllib.parse.urlparse(origin).netloc != self.headers.get('Host'):
-                    return self.send_problem(403, 'cross-site requests are refused')
-            length = int(self.headers.get('Content-Length') or 0)
-            body = self.rfile.read(length) if length > 0 else (b'' if self.command == 'POST' else None)
-            headers = {name: self.headers[name] for name in FORWARDED_REQUEST_HEADERS if self.headers.get(name)}
-            if token:
-                headers['Authorization'] = f'Bearer {token}'
-            request = urllib.request.Request(upstream + self.path, data=body, headers=headers, method=self.command)
-            try:
-                response = opener(request, timeout=PROXY_TIMEOUT)
-            except urllib.error.HTTPError as refusal:
-                response = refusal
-            except (urllib.error.URLError, OSError) as problem:
-                return self.send_problem(502, f'the GPU machine at {upstream} did not answer: {getattr(problem, "reason", problem)}')
-            with contextlib.closing(response):
-                self.relay(response)
-
-        def relay(self, response):
-            self.send_response(getattr(response, 'status', None) or response.getcode())
-            for name in FORWARDED_RESPONSE_HEADERS:
-                value = response.headers.get(name)
-                if value:
-                    self.send_header(name, value)
-            self.end_headers()
-            if self.command == 'HEAD':
-                return
-            read = getattr(response, 'read1', None) or response.read
-            try:
-                while True:
-                    chunk = read(CHUNK)
-                    if not chunk:
-                        return
-                    self.wfile.write(chunk)
-                    self.wfile.flush()
-            except OSError:
-                return
+                    return send_problem(self, 403, 'cross-site requests are refused')
+            relay_request(self, upstream, token, opener)
 
         def do_GET(self):
             self.forward()
@@ -542,21 +809,18 @@ def remote_get(config: Config, path: str, opener=urllib.request.urlopen, timeout
         raise FoundryError(f'{config.remote_url} did not answer like a foundry3d studio') from None
 
 
-def serve_via_proxy(config: Config, local_host: str = '127.0.0.1', local_port: int = REMOTE_PORT, opener=urllib.request.urlopen) -> int:
+def serve_via_proxy(config: Config, local_host: str = '127.0.0.1', local_port: int = REMOTE_PORT, opener=urllib.request.urlopen, serve=None) -> int:
     shown = f'http://{http_host(connect_host(local_host))}:{local_port}'
     if port_serving_foundry(local_host, local_port):
         say(f'foundry3d  {shown}  is already live (via {config.remote_url})')
         return 0
     remote_get(config, '/api/presets', opener, timeout=15)
-    server = make_proxy_server(config.remote_url, config.remote_token, local_host, local_port, opener)
-    say(f'foundry3d  {shown}  (linked to {config.remote_url})')
+    bridge = RemoteBridge(config, opener=opener)
+    bridge.adopt_url(config.remote_url, config.remote_token)
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
+        return (serve or studio_server())(config, local_host, local_port, bridge=bridge, banner=f'foundry3d  {shown}  (linked to {config.remote_url})')
     finally:
-        server.server_close()
-    return 0
+        bridge.close()
 
 
 def link_status(config: Config, opener=urllib.request.urlopen, local_port: int = REMOTE_PORT) -> dict:

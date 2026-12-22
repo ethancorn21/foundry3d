@@ -128,7 +128,7 @@ def test_failed_job_names_its_stage_and_leaves_no_folder(studio, broken):
     assert json.loads(fetch(studio + '/api/jobs')[2])['jobs'][0]['id'] == job['id']
 
 
-LEAKS = ('Native PBR', 'Triangle budget', 'Plinth', 'Contact sheet', 'Finishing log', 'Bounds + QA', 'QUALITY GATE', 'non-manifold', 'VRAM', 'albedo check', 'environment ready', 'Qwen-Image', 'BiRefNet', 'MoGe', 'DINOv3', 'Pixal3D', 'TRELLIS', 'Describe one object')
+LEAKS = ('Native PBR', 'Triangle budget', 'Plinth', 'Contact sheet', 'Finishing log', 'Bounds + QA', 'QUALITY GATE', 'non-manifold', 'VRAM', 'albedo check', 'environment ready', 'Qwen-Image', 'BiRefNet', 'MoGe', 'DINOv3', 'Pixal3D', 'TRELLIS', 'Describe one object', 'ComfyUI', 'Blender', 'CUDA')
 
 
 def test_the_page_is_a_minimal_studio(studio):
@@ -136,7 +136,19 @@ def test_the_page_is_a_minimal_studio(studio):
     script = fetch(studio + '/static/app.js')[2].decode()
     for ident in ('canvas', 'prompt', 'material-input', 'material-menu', 'material-toggle', 'download', 'alert', 'alert-close', 'history', 'go', 'file', 'progress-bar'):
         assert f'id="{ident}"' in page, ident
+    for ident in ('settings-open', 'settings-dot', 'settings-modal', 'settings-title', 'settings-status', 'settings-close', 'mode-local', 'mode-remote', 'pane-local', 'pane-remote',
+                  'local-gpu-single', 'local-gpu-select', 'local-gpu-none', 'local-save', 'remote-form', 'remote-target', 'remote-code', 'settings-error', 'remote-disconnect', 'remote-connect'):
+        assert f'id="{ident}"' in page, ident
     assert '<title>foundry3d</title>' in page and 'window.alert' not in script
+    assert 'id="settings-modal" hidden' in page and 'aria-label="Settings"' in page and '/api/settings/gpu' in script
+
+
+def test_the_studio_says_where_its_gpu_is(studio, ready, fake_comfy, tmp_path):
+    status, _, body = fetch(studio + '/api/settings/gpu')
+    info = json.loads(body)
+    assert status == 200 and info['mode'] == 'comfy' and info['target'] == fake_comfy.url and info['ready'] is True and info['can_disconnect'] is True
+    assert info['active_gpu'] == 'Test GPU (24.0 GB)' and isinstance(info['gpus'], list) and info['gpu'] == 'auto'
+    assert 'token' not in body.decode() and str(tmp_path) not in body.decode()
 
 
 def test_the_page_never_talks_about_the_backend(studio):

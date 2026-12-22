@@ -20,10 +20,56 @@
     <span>foundry3d</span>
   </div>
 
-  <a class="download" id="download" hidden>
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    <span>Download</span>
-  </a>
+  <div class="top-actions">
+    <a class="download" id="download" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <span>Download</span>
+    </a>
+    <button type="button" class="icon-pill" id="settings-open" aria-label="Settings" title="Settings" aria-haspopup="dialog" aria-controls="settings-modal">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+      <i class="need" id="settings-dot" hidden></i>
+    </button>
+  </div>
+
+  <div class="modal-backdrop" id="settings-modal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="modal-head">
+        <h2 id="settings-title">GPU</h2>
+        <span class="pill" id="settings-status"></span>
+        <button type="button" class="modal-close" id="settings-close" aria-label="Close">&times;</button>
+      </div>
+      <div class="segmented" role="group" aria-label="Where to run">
+        <button type="button" id="mode-local" aria-pressed="true">This machine</button>
+        <button type="button" id="mode-remote" aria-pressed="false">Remote</button>
+      </div>
+      <div class="pane" id="pane-local">
+        <p class="readout" id="local-gpu-single" hidden></p>
+        <select id="local-gpu-select" aria-label="GPU" hidden></select>
+        <p class="hint" id="local-gpu-none" hidden>No GPU found on this machine. Switch to Remote to connect one.</p>
+        <div class="modal-actions">
+          <button type="button" class="go" id="local-save" hidden>Use this machine</button>
+        </div>
+      </div>
+      <div class="pane" id="pane-remote" hidden>
+        <p class="readout connected" id="remote-active" hidden></p>
+        <form id="remote-form" autocomplete="off" novalidate>
+          <label class="field">
+            <span>Address</span>
+            <input type="text" id="remote-target" placeholder="gpu-box or http://192.168.1.50:7860" spellcheck="false" autocapitalize="off" autocorrect="off">
+          </label>
+          <label class="field">
+            <span>Pairing code</span>
+            <input type="text" id="remote-code" placeholder="Optional" spellcheck="false" autocapitalize="characters" autocorrect="off">
+          </label>
+          <p class="modal-error" id="settings-error" role="alert" hidden></p>
+          <div class="modal-actions">
+            <button type="button" class="ghost" id="remote-disconnect" hidden>Disconnect</button>
+            <button type="submit" class="go" id="remote-connect">Connect</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
 
   <div class="alert" id="alert" role="alert" hidden>
     <span id="alert-text"></span>
@@ -33,6 +79,12 @@
   <nav class="rail" id="history" aria-label="Creations" hidden></nav>
 
   <form class="composer" id="create" autocomplete="off">
+    <div class="approval" id="approval" role="group" aria-label="Review the picture" hidden>
+      <span class="approval-text">Happy with this picture?</span>
+      <button type="button" class="ghost" id="approval-cancel">Cancel</button>
+      <button type="button" class="ghost" id="approval-retry">Regenerate</button>
+      <button type="button" class="go" id="approval-continue">Continue</button>
+    </div>
     <div class="progress-bar" id="progress-bar" hidden><i></i></div>
     <div class="entry">
       <button type="button" class="icon" id="image-pick" aria-label="Start from an image" title="Start from an image">
@@ -47,6 +99,7 @@
       <textarea id="prompt" rows="1" placeholder="Describe an object…" aria-label="Describe an object"></textarea>
     </div>
     <div class="dock">
+      <div class="controls">
       <div class="material" id="material-box">
         <i class="swatch" id="material-swatch"></i>
         <input type="text" id="material-input" placeholder="Material" autocomplete="off" spellcheck="false" aria-label="Material" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="material-menu">
@@ -54,6 +107,15 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 14.5l5-5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
         <div class="material-menu" id="material-menu" role="listbox" aria-label="Materials" hidden></div>
+      </div>
+      <button type="button" class="pill-toggle" id="mode-toggle" aria-label="Picture review" title="Pause to review the picture before building">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><circle cx="12" cy="12" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>
+        <span id="mode-label">Auto</span>
+      </button>
+      <button type="button" class="pill-toggle" id="quality-toggle" aria-label="Quality" title="Quality">
+        <span class="level" id="quality-level" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span id="quality-label">Standard</span>
+      </button>
       </div>
       <button type="submit" class="go" id="go">Create</button>
     </div>

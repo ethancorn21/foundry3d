@@ -24,7 +24,19 @@ SHEET_VERDICTS = {'pass': ('PASS', (110, 200, 140)), 'warn': ('WARN', (230, 195,
 TEXTURE_TAILS = ('_basecolor.jpg', '_orm.png', '_normal.png')
 PROTECTIONS = ('thin', 'top', 'none')
 BASES = ('auto', 'keep', 'strip')
+VIEW_MODES = ('all', 'thumb', 'none')
+LEGACY_VIEWS = {'all': True, 'none': False}
+THUMB_VIEW = 'quarter'
 RECIPE = 1
+
+
+def views_mode(views) -> str:
+    if isinstance(views, bool) or views is None:
+        return 'all' if views else 'none'
+    mode = str(views).strip().lower()
+    if mode not in VIEW_MODES:
+        raise ValueError(f"views '{views}' is not one of {', '.join(VIEW_MODES)} (or true / false)")
+    return mode
 
 
 @dataclass(frozen=True)
@@ -47,11 +59,16 @@ class FinishSettings:
     focus: float = 0.84
     zoom: float = 2.2
     texture: int = 2048
-    views: bool = True
+    views: bool | str = True
     strict: bool = False
+
+    @property
+    def views_mode(self) -> str:
+        return views_mode(self.views)
 
     def validated(self) -> 'FinishSettings':
         resolve_material(self.material)
+        views_mode(self.views)
         if self.plinth not in PLINTHS:
             raise ValueError(f"unknown plinth '{self.plinth}'; choose one of {', '.join(PLINTHS)}")
         if self.texture not in TEXTURE_SIZES:
@@ -101,7 +118,7 @@ def blender_version(blender: Path) -> tuple[int, ...] | None:
 def scene_spec(settings: FinishSettings, raw: Path, name: str, out: Path, source: str, views: Path | None) -> dict:
     material = resolve_material(settings.material)
     return {
-        'raw': str(raw), 'name': name, 'out': str(out), 'source': source, 'views': str(views) if views else None,
+        'raw': str(raw), 'name': name, 'out': str(out), 'source': source, 'views': str(views) if views else None, 'views_mode': settings.views_mode if views else 'none',
         'tris': settings.tris, 'material': material.name, 'plinth': settings.plinth, 'plinth_height': settings.plinth_height,
         'plinth_colour': parse_colour(settings.plinth_color), 'base': settings.base, 'level': settings.level, 'align': settings.align,
         'yaw': settings.yaw, 'size': settings.size, 'protect': settings.protect, 'protect_strength': settings.protect_strength if settings.protect != 'none' else 0.0,
@@ -178,7 +195,8 @@ def finish_mesh(config: Config, raw: Path, name: str, out: Path, settings: Finis
         raise ConfigError('Blender was not found. Install Blender 4.2 or newer and set FOUNDRY3D_BLENDER to its executable. `foundry3d doctor` shows what was detected.')
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
-    views_dir = out / 'views' if settings.views else None
+    mode = settings.views_mode
+    views_dir = out / 'views' if mode != 'none' else None
     card_path = out / f'{name}.json'
     card_path.unlink(missing_ok=True)
     started = time.time()
@@ -207,8 +225,12 @@ def finish_mesh(config: Config, raw: Path, name: str, out: Path, settings: Finis
     card['strict'] = settings.strict
     card['openEdges'] = open_edges_of(card)
     card['verdict'] = judged(card['passed'], settings.strict)
-    views = {view: views_dir / f'{name}_{view}.jpg' for view in VIEW_NAMES if views_dir and (views_dir / f'{name}_{view}.jpg').is_file()}
-    sheet = contact_sheet(views, card, out / f'{name}_sheet.jpg', reference) if views else None
+    shots = (THUMB_VIEW,) if mode == 'thumb' else VIEW_NAMES
+    views = {view: views_dir / f'{name}_{view}.jpg' for view in shots if views_dir and (views_dir / f'{name}_{view}.jpg').is_file()}
+    sheet_path = out / f'{name}_sheet.jpg'
+    if mode == 'thumb':
+        sheet_path.unlink(missing_ok=True)
+    sheet = contact_sheet(views, card, sheet_path, reference) if views and mode == 'all' else None
     card_path.write_text(json.dumps(card, indent=1))
     result = FinishResult(glb, card, {kind: out / filename for kind, filename in card['textures'].items()}, views, sheet, inspection, time.time() - started, said)
     if card['verdict'] == 'fail':

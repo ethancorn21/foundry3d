@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import base64
 import hashlib
 import hmac
@@ -10,6 +11,8 @@ import os
 import queue
 import re
 import secrets
+import shutil
+import signal
 import socket
 import sys
 import threading
@@ -20,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .. import materials
+from ..comfy import ComfySession
 from ..config import HOME_DIR, Config
 from ..errors import FoundryError
 from ..graphs import ASPECTS
@@ -27,6 +31,7 @@ from ..graphs import STAGE_KEYS
 from ..finish_mesh import open_edges_of
 from ..pipeline import MANIFEST, OPTION_NAMES, AssetResult, Foundry, stage_table
 from ..previews import BUILD_LABEL, BUILD_STAGE, BUILD_STEPS
+from ..remote import RemoteBridge, relay_request
 from ..setup_models import doctor, local_gpus, pick_best_gpu
 
 STATIC = Path(__file__).parent / 'static'
@@ -34,7 +39,10 @@ UPLOAD_LIMIT = 40 * 2 ** 20
 UPLOAD_TYPES = {'.png', '.jpg', '.jpeg', '.webp'}
 LOG_LINES = 200
 HEARTBEAT = 15.0
-FINISHED = ('done', 'failed')
+FINISHED = ('done', 'failed', 'cancelled')
+JOB_ACTIONS = ('approve', 'retry', 'cancel')
+JOB_ROUTE = re.compile(rf"^/api/jobs/([A-Za-z0-9]+)/({'|'.join(JOB_ACTIONS)})$")
+TRUE_WORDS = ('1', 'true', 'yes', 'on')
 WEB_OPTIONS = tuple(name for name in OPTION_NAMES if name not in ('prompt', 'image', 'out_dir', 'strict'))
 SAFE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
 PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
@@ -43,8 +51,21 @@ PAIR_LIFETIME = 600.0
 PAIR_ATTEMPTS = 10
 TOKEN_COOKIE = 'foundry3d_token'
 TOKEN_FILE = 'server_token'
+SETTINGS_ROUTE = '/api/settings/gpu'
 mimetypes.add_type('model/gltf-binary', '.glb')
 mimetypes.add_type('text/javascript', '.js')
+
+
+class Conflict(Exception):
+    pass
+
+
+def truthy(value) -> bool:
+    return value is True or str(value).strip().lower() in TRUE_WORDS
+
+
+def server_log(text: str):
+    print(f'foundry3d: {text}', file=sys.stderr, flush=True)
 
 
 def build_table() -> list[dict]:
@@ -85,13 +106,31 @@ class Studio:
     def __init__(self, config: Config, foundry_factory=None):
         self.config = config
         self.library = Path(config.output_dir)
-        self.foundry_factory = foundry_factory or (lambda on_log: Foundry(config, on_log=on_log))
+        self.foundry_factory = foundry_factory or self.make_foundry
+        self.session = None
         self.jobs = {}
         self.order = []
         self.lock = threading.Condition()
         self.pending = queue.Queue()
         self.worker = threading.Thread(target=self.work, daemon=True)
         self.worker.start()
+
+    def shared_session(self) -> ComfySession:
+        with self.lock:
+            if self.session is None or self.session.config is not self.config:
+                if self.session:
+                    self.session.shutdown()
+                self.session = ComfySession(self.config, server_log, keep_warm=self.config.comfy_idle > 0)
+            return self.session
+
+    def make_foundry(self, on_log) -> Foundry:
+        return Foundry(self.config, on_log=on_log, session=self.shared_session())
+
+    def shutdown(self):
+        with self.lock:
+            session, self.session = self.session, None
+        if session:
+            session.shutdown()
 
     def assets(self) -> list[dict]:
         found = []
@@ -142,10 +181,12 @@ class Studio:
                 options.pop('material_prompt')
         if upload and options.get('material_prompt'):
             raise ValueError('pick a material preset when starting from an image')
+        review = not upload and truthy(body.get('approve_image', (body.get('options') or {}).get('approve_image')))
         request = {'prompt': prompt or None, 'image': str(self.save_upload(upload)) if upload else None, **options}
         job = {
             'id': uuid.uuid4().hex[:12], 'status': 'queued', 'created': time.time(), 'label': prompt or Path(request['image']).name,
             'stages': [{**stage, 'status': 'pending', 'seconds': None, 'progress': None} for stage in stage_table()], 'log': [], 'error': None, 'asset': None, 'request': request, 'previews': [], 'version': 0,
+            'approve_image': review, 'approved': False, 'reviews': 0,
         }
         with self.lock:
             self.jobs[job['id']] = job
@@ -182,15 +223,83 @@ class Studio:
 
     def work(self):
         while True:
-            job = self.jobs[self.pending.get()]
+            ident = self.pending.get()
+            with self.lock:
+                job = self.jobs.get(ident)
+                if not job or job['status'] != 'queued':
+                    continue
+                job['status'], job['started'] = 'running', time.time()
+                self.changed(job)
             self.run(job)
+
+    def reference_path(self, job: dict) -> Path:
+        return Path(self.config.cache_dir) / 'previews' / 'jobs' / f"{job['id']}.png"
+
+    def reviewing(self, job: dict) -> bool:
+        return bool(job.get('approve_image')) and not job.get('approved') and bool(job['request'].get('prompt'))
+
+    def hold(self, job: dict, picture: Path):
+        target = self.reference_path(job)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(picture, target)
+        with self.lock:
+            job['reviews'] += 1
+            job['previews'].append({
+                'kind': 'reference', 'stage': BUILD_STAGE['reference'], 'index': STAGE_KEYS.index(BUILD_STAGE['reference']), 'label': BUILD_LABEL['reference'],
+                'url': f"/api/jobs/{job['id']}/reference?v={job['reviews']}", 'at': round(time.time() - job['started'], 1),
+            })
+            job['status'] = 'awaiting_approval'
+            self.changed(job)
+
+    def transition(self, ident: str, allowed: tuple, change) -> dict:
+        with self.lock:
+            job = self.jobs.get(ident)
+            if not job:
+                raise LookupError('no such job')
+            if job['status'] not in allowed:
+                raise Conflict(f"the job is {job['status'].replace('_', ' ')}")
+            requeue = change(job)
+            self.changed(job)
+        if requeue:
+            self.pending.put(ident)
+        return self.public(job)
+
+    def approve(self, ident: str) -> dict:
+        def approved(job):
+            job['approved'], job['status'] = True, 'queued'
+            return True
+        return self.transition(ident, ('awaiting_approval',), approved)
+
+    def retry(self, ident: str) -> dict:
+        def again(job):
+            job['request']['seed'] = int(job['request'].get('seed', 42)) + 1
+            job['stages'][0].update(status='pending', progress=None, seconds=None)
+            job['status'] = 'queued'
+            return True
+        return self.transition(ident, ('awaiting_approval',), again)
+
+    def cancel(self, ident: str) -> dict:
+        def cancelled(job):
+            job['status'], job['finished'] = 'cancelled', time.time()
+            return False
+        found = self.transition(ident, ('awaiting_approval', 'queued'), cancelled)
+        self.reference_path(found).unlink(missing_ok=True)
+        return found
+
+    def pending_reference(self, ident: str) -> Path | None:
+        job = self.jobs.get(ident)
+        if not job or not job.get('reviews'):
+            return None
+        path = self.reference_path(job)
+        return path if path.is_file() else None
 
     def run(self, job: dict):
         def on_event(event):
             with self.lock:
                 if event['status'] == 'preview':
                     shown = build_step(event, self.library)
-                    if shown:
+                    held = shown and shown['kind'] == 'reference' and any(entry['kind'] == 'reference' for entry in job['previews'])
+                    if shown and not held:
                         job['previews'].append({**shown, 'at': round(time.time() - job['started'], 1)})
                 else:
                     stage = job['stages'][event['index']]
@@ -204,19 +313,21 @@ class Studio:
                 job['log'] = (job['log'] + [text])[-LOG_LINES:]
                 self.changed(job)
 
-        with self.lock:
-            job['status'], job['started'] = 'running', time.time()
-            self.changed(job)
         foundry = None
         try:
             foundry = self.foundry_factory(on_log)
+            if self.reviewing(job):
+                picture = foundry.generate_reference(on_event=on_event, out_dir=str(self.library), **job['request'])
+                return self.hold(job, picture.path)
             result = foundry.generate(on_event=on_event, out_dir=str(self.library), **job['request'])
             summary = asset_summary(result)
+            self.reference_path(job).unlink(missing_ok=True)
             with self.lock:
                 job['status'], job['asset'], job['finished'] = 'done', summary, time.time()
                 self.changed(job)
         except Exception as problem:
             print(f'foundry3d: job {job["id"]} failed: {problem}', file=sys.stderr, flush=True)
+            self.reference_path(job).unlink(missing_ok=True)
             with self.lock:
                 job['status'], job['error'] = 'failed', str(problem) if isinstance(problem, (FoundryError, ValueError, TypeError)) else f'{type(problem).__name__}: {problem}'
                 for stage in job['stages']:
@@ -324,7 +435,37 @@ def lan_address() -> str:
         probe.close()
 
 
-def make_handler(studio: Studio, gate: PairingGate | None = None):
+def settings_port(value) -> int:
+    if value in (None, ''):
+        return 7860
+    port = int(value)
+    if not 0 < port < 65536:
+        raise ValueError('the port must be between 1 and 65535')
+    return port
+
+
+def apply_settings(bridge: RemoteBridge, body: dict) -> dict:
+    mode = str(body.get('mode') or '')
+    if mode == 'local':
+        return bridge.set_local(body.get('gpu'))
+    if mode == 'remote':
+        code = str(body.get('code') or '').strip() or None
+        return bridge.connect_remote(str(body.get('target') or ''), code, settings_port(body.get('port')))
+    raise ValueError('choose this machine or a remote one')
+
+
+def job_action(route: str) -> tuple[str, str] | None:
+    found = JOB_ROUTE.match(route)
+    return (found.group(1), found.group(2)) if found else None
+
+
+def handled_here(route: str) -> bool:
+    return route == '/' or route.startswith('/static/') or route == SETTINGS_ROUTE
+
+
+def make_handler(studio: Studio, gate: PairingGate | None = None, bridge: RemoteBridge | None = None):
+    bridge = bridge or RemoteBridge(studio.config)
+
     class Handler(BaseHTTPRequestHandler):
         server_version = 'foundry3d'
 
@@ -434,10 +575,43 @@ def make_handler(studio: Studio, gate: PairingGate | None = None):
             self.end_headers()
             return True
 
+        def relayed(self, route: str) -> bool:
+            link = bridge.upstream
+            if not link or handled_here(route):
+                return False
+            relay_request(self, link[0], link[1], bridge.opener, bridge.target)
+            return True
+
+        def drain(self):
+            length = int(self.headers.get('Content-Length') or 0)
+            if 0 < length <= UPLOAD_LIMIT:
+                self.rfile.read(length)
+
+        def act(self, ident: str, verb: str):
+            self.drain()
+            try:
+                return self.send_json(getattr(studio, verb)(ident))
+            except LookupError as problem:
+                return self.send_json({'error': str(problem)}, 404)
+            except Conflict as problem:
+                return self.send_json({'error': str(problem)}, 409)
+
+        def settings(self):
+            if self.command == 'GET' or self.command == 'HEAD':
+                return self.send_json(bridge.status())
+            try:
+                return self.send_json(apply_settings(bridge, self.read_body()))
+            except (FoundryError, ValueError, TypeError) as problem:
+                return self.send_json({'error': str(problem)}, 400)
+
         def do_GET(self):
             if self.pair_browser() or self.refused():
                 return
             route = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
+            if route == SETTINGS_ROUTE:
+                return self.settings()
+            if self.relayed(route):
+                return
             if route == '/':
                 return self.send_file(STATIC / 'index.html', STATIC)
             if route.startswith('/static/'):
@@ -461,6 +635,9 @@ def make_handler(studio: Studio, gate: PairingGate | None = None):
                 return self.send_json({'jobs': studio.recent_jobs()})
             if route.startswith('/api/jobs/') and route.endswith('/events'):
                 return self.send_events(route[len('/api/jobs/'):-len('/events')])
+            if route.startswith('/api/jobs/') and route.endswith('/reference'):
+                found = studio.pending_reference(route[len('/api/jobs/'):-len('/reference')])
+                return self.send_file(found, found.parent) if found else self.send_json({'error': 'no picture is waiting for this job'}, 404)
             if route.startswith('/api/jobs/'):
                 found = studio.job(route[len('/api/jobs/'):])
                 return self.send_json(found, 200) if found else self.send_json({'error': 'no such job'}, 404)
@@ -477,6 +654,13 @@ def make_handler(studio: Studio, gate: PairingGate | None = None):
                 return self.pair()
             if self.refused():
                 return
+            if route == SETTINGS_ROUTE:
+                return self.settings()
+            if self.relayed(route):
+                return
+            action = job_action(route)
+            if action:
+                return self.act(*action)
             if route != '/api/jobs':
                 return self.send_json({'error': 'not found'}, 404)
             try:
@@ -487,10 +671,30 @@ def make_handler(studio: Studio, gate: PairingGate | None = None):
     return Handler
 
 
-def make_server(config: Config, host: str = '127.0.0.1', port: int = 7860, foundry_factory=None, gate: PairingGate | None = None) -> tuple[ThreadingHTTPServer, Studio]:
+class StudioServer(ThreadingHTTPServer):
+    daemon_threads = True
+    bridge: RemoteBridge | None = None
+    studio: Studio | None = None
+
+    def server_close(self):
+        try:
+            if self.bridge is not None:
+                self.bridge.close()
+        finally:
+            try:
+                if self.studio is not None:
+                    self.studio.shutdown()
+            finally:
+                super().server_close()
+
+
+def make_server(config: Config, host: str = '127.0.0.1', port: int = 7860, foundry_factory=None, gate: PairingGate | None = None, bridge: RemoteBridge | None = None) -> tuple[ThreadingHTTPServer, Studio]:
     studio = Studio(config, foundry_factory)
-    server = ThreadingHTTPServer((host, port), make_handler(studio, gate))
-    server.daemon_threads = True
+    bridge = bridge or RemoteBridge(config)
+    bridge.attach(studio)
+    server = StudioServer((host, port), make_handler(studio, gate, bridge))
+    server.bridge = bridge
+    server.studio = studio
     return server, studio
 
 
@@ -506,18 +710,26 @@ def pairing_banner(host: str, port: int, gate: PairingGate) -> str:
     ))
 
 
-def serve(config: Config, host: str = '127.0.0.1', port: int = 7860, pair: bool = False, token: str | None = None) -> int:
+def serve(config: Config, host: str = '127.0.0.1', port: int = 7860, pair: bool = False, token: str | None = None, bridge: RemoteBridge | None = None, banner: str | None = None) -> int:
     Path(config.output_dir).mkdir(parents=True, exist_ok=True)
     gate = None
     if pair:
         gate = PairingGate(token=token)
         host = '0.0.0.0' if host == '127.0.0.1' else host
-    server, studio = make_server(config, host, port, gate=gate)
+    try:
+        server, studio = make_server(config, host, port, gate=gate, bridge=bridge)
+    except BaseException:
+        if bridge is not None:
+            bridge.close()
+        raise
     if gate:
         print(pairing_banner(host, server.server_address[1], gate), file=sys.stderr, flush=True)
     else:
-        print(f'foundry3d studio  http://{host}:{server.server_address[1]}', file=sys.stderr, flush=True)
-    print(f'asset library     {studio.library}', file=sys.stderr, flush=True)
+        print(banner or f'foundry3d studio  http://{host}:{server.server_address[1]}', file=sys.stderr, flush=True)
+    if not banner:
+        print(f'asset library     {studio.library}', file=sys.stderr, flush=True)
+    atexit.register(studio.shutdown)
+    stop_on_signals()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -525,3 +737,17 @@ def serve(config: Config, host: str = '127.0.0.1', port: int = 7860, pair: bool 
     finally:
         server.server_close()
     return 0
+
+
+def stop_on_signals():
+    def stop(number, frame):
+        raise KeyboardInterrupt
+    for name in ('SIGTERM', 'SIGHUP'):
+        number = getattr(signal, name, None)
+        if number is None:
+            continue
+        try:
+            if signal.getsignal(number) is not signal.SIG_IGN:
+                signal.signal(number, stop)
+        except (ValueError, OSError):
+            continue

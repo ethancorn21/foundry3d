@@ -59,9 +59,15 @@ NODE_STAGES = {
     'surface': 'decode', 'solid': 'decode', 'dense': 'decode', 'smooth': 'decode', 'charts': 'decode',
     'colour_stage': 'texture', 'colour': 'texture', 'colour_voxels': 'texture', 'paint': 'texture', 'relief': 'texture', 'dressed': 'texture', 'final': 'texture', 'save': 'texture',
 }
+NODE_SPANS = {
+    'layout': (0.0, 0.15), 'shape': (0.15, 0.65), 'detail': (0.65, 1.0),
+    'colour': (0.0, 0.6), 'paint': (0.6, 0.85), 'relief': (0.85, 1.0),
+}
+SPANNED_STAGES = frozenset(NODE_STAGES[node] for node in NODE_SPANS)
 PREVIEW_TAPS = {'save_points': 'points', 'save_voxels': 'voxels', 'save_clay': 'clay', 'save_painted': 'painted'}
 PREVIEW_CLASSES = ('MoGePointMapToMesh', 'Foundry3DSaveVoxels', 'PaintMesh')
 POINT_STRIDE = 6
+CAGE_SMOOTHING = 4
 CLAY_FACES = 15000
 PAINTED_FACES = 60000
 
@@ -155,7 +161,7 @@ def image_to_3d_graph(picture: str, tinted: str, prefix: str, settings: ShapeSet
         'colour_stage': {'class_type': 'Trellis2TextureStage', 'inputs': {'positive': ['upsample_stage', 0], 'negative': ['upsample_stage', 1], 'shape_latent': ['detail', 0]}},
         'colour': _sampler(['denoiser', 0], 'colour_stage', seed + 1, 12, 1.0, 'normal'),
         'colour_voxels': {'class_type': 'VaeDecodeTextureTrellis', 'inputs': {'samples': ['colour', 0], 'vae': ['colour_vae', 0], 'shape_subdivides': ['surface', 1]}},
-        'solid': {'class_type': 'RemeshMesh', 'inputs': {'mesh': ['surface', 0], 'resolution': settings.cage, 'sign_mode': 'solid', 'sign_mode.fill': 20.0, 'sign_mode.qef': False, 'band': 1.0, 'project_back': 0.0, 'fix_poles': False, 'smooth_iters': 20, 'drop_small_components': 0.01, 'precluster_max_verts': 20000000}},
+        'solid': {'class_type': 'RemeshMesh', 'inputs': {'mesh': ['surface', 0], 'resolution': settings.cage, 'sign_mode': 'solid', 'sign_mode.fill': 20.0, 'sign_mode.qef': False, 'band': 1.0, 'project_back': 0.0, 'fix_poles': False, 'smooth_iters': CAGE_SMOOTHING, 'drop_small_components': 0.01, 'precluster_max_verts': 20000000}},
         'dense': {'class_type': 'DecimateMesh', 'inputs': {'mesh': ['solid', 0], 'target_face_count': settings.faces, 'placement_mode': 'midpoint'}},
         'smooth': {'class_type': 'MeshSmoothNormals', 'inputs': {'mesh': ['dense', 0], 'crease_angle': 180.0}},
         'charts': {'class_type': 'UnwrapMesh', 'inputs': {'mesh': ['smooth', 0], 'segmenter': 'pec', 'resolution': settings.atlas, 'padding': 1, 'weld_distance': 0.0002}},

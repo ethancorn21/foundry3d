@@ -11,12 +11,12 @@ from .errors import ComfyError
 from .graphs import MODELS, aspect_size, text_to_image_graph
 
 STUDIO_TEMPLATE = (
-    '{prompt}. Studio product photograph of this one complete object alone, centred, the whole object inside the frame with a clear margin on every side, '
-    'seen from the front at eye level in a slight three-quarter view, standing upright on its natural base. '
-    'Plain seamless pale grey backdrop, soft even diffuse lighting from all sides, no cast shadow, no floor, no pedestal, no stand, no hands, no text, no other objects.'
+    '{prompt}. Studio product photo of a single complete object, centred with clear margin, '
+    '45-degree three-quarter view showing depth and side profile, resting naturally. '
+    'Seamless neutral grey studio backdrop, soft even lighting, isolated object.'
 )
 DEFAULT_NEGATIVE = 'floor, ground, table, cast shadow, pedestal, display stand, hands, people, text, watermark, frame, border, several objects, cropped, cut off, blurry'
-RECIPE = 3
+RECIPE = 4
 
 
 @dataclass(frozen=True)

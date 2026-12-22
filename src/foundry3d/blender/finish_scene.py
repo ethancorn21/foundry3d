@@ -13,6 +13,7 @@ from mathutils.geometry import convex_hull_2d
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import manifold
+import texels
 
 CAGE_VOXEL = 0.0016
 SHELL_DENSITY, SHELL_OVER = 2.5, 4.0
@@ -22,6 +23,8 @@ SOUND_SHARE, SOUND_FLAWS = 0.3, 0.001
 FOLD, FOLD_PASSES = -0.2, 6
 VIEWS = (('front', 0, 8, 1.0, 0.5), ('quarter', 40, 22, 1.0, 0.5), ('side', 90, 8, 1.0, 0.5), ('back', 180, 8, 1.0, 0.5), ('top', 20, 76, 1.0, 0.5), ('detail', 30, 14, 2.0, 0.7), ('base_contact', 25, 3, 2.0, 0.08))
 VIEW_SIDE, VIEW_LENS, VIEW_SAMPLES, VIEW_FIT = 640, 85.0, 48, 0.88
+THUMB_SIDE, THUMB_SAMPLES = 384, 16
+VIEW_MODES = {'all': (VIEW_SIDE, VIEW_SAMPLES, VIEWS), 'thumb': (THUMB_SIDE, THUMB_SAMPLES, tuple(view for view in VIEWS if view[0] == 'quarter'))}
 FLAT_CARD, FLAT_CARD_SPREAD = 0.015, 0.6
 CREASE = math.radians(58)
 FLAT_NORMAL = (0.5, 0.5, 1.0)
@@ -38,17 +41,19 @@ LOW_ZONE, LEVEL_BIN, UPWARD = 0.2, 0.002, 0.8
 BASE_AREA, BASE_RUN, BASE_GAP = 0.012, 0.03, 2
 OUTLINE_STEP, OUTLINE_SOLES, OUTLINE_RIM, OUTLINE_WAIST, SECTORS = 0.004, 3, 10, 15, 48
 BASE_FILL, BASE_KEPT, BASE_WAIST = 0.55, 0.8, 0.62
-NATIVE_SHRINK, GUTTER, UNPAINTED = 2, 24, 0.04
+GUTTER, UNPAINTED = 24, 0.04
+EMIT_SAMPLES, HIT = 4, 0.5
 COLOUR_QUALITY = 90
 UV_CRUSH = 0.05
-ALONE_APART, ALONE_ROW = 3.0, 64
+UV_GAP = 0.002
+SECOND_CREASE = math.radians(30)
+ALONE_APART, ALONE_ROW, ALONE_MOST = 3.0, 64, 64
 CAGE_OUT, CAGE_REACH = 0.025, 0.07
 CUT_ABOVE, BARE_CUT = 0.004, 0.004
 SINK, PLINTH_MARGIN, PLINTH_BEVEL, PLINTH_SIDES, PLINTH_SHADE = 0.003, 0.022, 0.2, 48, 0.8
 SETTLE = 0.001
 CONTACT = 0.002
 SPARSE = 8
-NEAREST_BATCH = 200000
 SHADE_RANGE = (0.35, 1.6)
 LUMA = (0.2126, 0.7152, 0.0722)
 DEFAULT_ROUGHNESS = 0.6
@@ -505,18 +510,22 @@ def shell_voxel(mesh, tris):
 
 def closed_low(source, tris, sound, whole, protect, focus, keep, strict):
     best = None
+    watertight = 0
     wrap = shell_voxel(source.data, tris)
     for coarser, share in ATTEMPTS:
-        if coarser and best and manifold.closed(best[2], tris, sound, whole):
+        if watertight >= manifold.WATERTIGHT_TRIES or coarser and best and manifold.closed(best[2], tris, sound, whole):
             break
         voxel = wrap * coarser
         obj = thinned(source, round(tris * share), voxel, protect, focus, keep)
         report = audit(obj.data)
         rank = manifold.defects(report, tris, sound, whole)
-        if not any(rank):
+        if not any(rank) or manifold.settled(report, tris, sound, whole):
+            if rank[2]:
+                say(f'kept a closed low mesh with {report["foldedFaces"]} folded faces, within the tolerance for {tris} triangles')
             if best:
                 bpy.data.objects.remove(best[0], do_unlink=True)
             return obj, voxel
+        watertight += manifold.closed(report, tris, sound, whole)
         where = f'a {voxel:.4f} shell' if voxel else 'the raw surface'
         say(f'low mesh of {report["triangles"]} triangles from {where} left {report["nonManifoldEdges"]} open edges, {report["insideOutSolids"]} inside-out solids, {report["foldedFaces"]} folded faces, volume {report["volume"]}; trying the next wrap')
         if best and (rank >= best[3] or voxel and rank[:2] != (0, 0)):
@@ -615,12 +624,35 @@ def alone(mesh, chosen):
             layer[loop].uv = (spot[0] + ALONE_APART * (1 + k % ALONE_ROW), spot[1] + ALONE_APART * (1 + k // ALONE_ROW))
 
 
+def evened():
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='SELECT')
+    bpy.ops.uv.select_all(action='SELECT')
+    bpy.ops.uv.average_islands_scale()
+    bpy.ops.object.mode_set(mode='OBJECT')
+
+
+def reprojected(obj, chosen, angle):
+    bpy.ops.object.mode_set(mode='EDIT')
+    bm = bmesh.from_edit_mesh(obj.data)
+    bm.faces.ensure_lookup_table()
+    for face, again in zip(bm.faces, chosen):
+        face.select_set(bool(again))
+    bm.select_flush_mode()
+    bmesh.update_edit_mesh(obj.data)
+    bpy.ops.uv.smart_project(angle_limit=angle, island_margin=UV_GAP, area_weight=0.0)
+    bpy.ops.object.mode_set(mode='OBJECT')
+    evened()
+
+
 def unwrap(obj, texture, focus, zoom):
     bm = bmesh.new()
     bm.from_mesh(obj.data)
+    bm.normal_update()
     label = charted(bm)
     for e in bm.edges:
-        e.seam = len({(label[f], f.calc_center_median().z > focus) for f in e.link_faces}) > 1
+        chart_edge = len({(label[f], f.calc_center_median().z > focus) for f in e.link_faces}) > 1
+        e.seam = chart_edge or len(e.link_faces) == 2 and e.calc_face_angle(0.0) >= CREASE
     bm.to_mesh(obj.data)
     bm.free()
     activate(obj)
@@ -631,27 +663,16 @@ def unwrap(obj, texture, focus, zoom):
     bpy.ops.object.mode_set(mode='OBJECT')
     folded = crushed(obj.data)
     if folded.any():
-        bpy.ops.object.mode_set(mode='EDIT')
-        bm = bmesh.from_edit_mesh(obj.data)
-        bm.faces.ensure_lookup_table()
-        for face, again in zip(bm.faces, folded):
-            face.select_set(bool(again))
-        bm.select_flush_mode()
-        bmesh.update_edit_mesh(obj.data)
-        bpy.ops.uv.smart_project(angle_limit=CREASE, island_margin=0.0, area_weight=0.0)
-        bpy.ops.mesh.select_all(action='SELECT')
-        bpy.ops.uv.select_all(action='SELECT')
-        bpy.ops.uv.average_islands_scale()
-        bpy.ops.object.mode_set(mode='OBJECT')
+        reprojected(obj, folded, CREASE)
         still = crushed(obj.data, True)
-        if still.any():
+        alone_count = int(still.sum())
+        if still.any() and alone_count <= ALONE_MOST:
             alone(obj.data, still)
-            bpy.ops.object.mode_set(mode='EDIT')
-            bpy.ops.mesh.select_all(action='SELECT')
-            bpy.ops.uv.select_all(action='SELECT')
-            bpy.ops.uv.average_islands_scale()
-            bpy.ops.object.mode_set(mode='OBJECT')
-        say(f'{int(folded.sum())} faces the unwrap crushed or folded were laid out again flat, {int(still.sum())} of them one by one')
+            evened()
+        elif still.any():
+            reprojected(obj, still, SECOND_CREASE)
+            alone_count = 0
+        say(f'{int(folded.sum())} faces the unwrap crushed or folded were laid out again flat, {int(still.sum())} of them needed a second pass ({alone_count} one by one)')
     if zoom != 1.0:
         layer = obj.data.uv_layers[0].data
         for face in obj.data.polygons:
@@ -660,7 +681,7 @@ def unwrap(obj, texture, focus, zoom):
                     layer[k].uv = layer[k].uv * zoom
     bpy.ops.object.mode_set(mode='EDIT')
     bpy.ops.mesh.select_all(action='SELECT')
-    bpy.ops.uv.pack_islands(rotate=True, margin_method='FRACTION', margin=5.0 / texture)
+    bpy.ops.uv.pack_islands(rotate=False, margin_method='FRACTION', margin=5.0 / texture)
     bpy.ops.object.mode_set(mode='OBJECT')
     obj.data.uv_layers[0].name = 'UVMap'
 
@@ -744,7 +765,7 @@ def located(low, texture):
     bake_settings = bpy.context.scene.render.bake
     bake_settings.use_selected_to_active, bake_settings.margin = False, 0
     activate(low)
-    bpy.ops.object.bake(type='EMIT')
+    baked('EMIT')
     bake_settings.use_selected_to_active, bake_settings.margin = True, GUTTER
     packed_spots = grid(image)[:, :, :3]
     covered = packed_spots.max(axis=2) > 0.01
@@ -753,56 +774,82 @@ def located(low, texture):
     return covered, spots
 
 
-def nearest_texels(figure, spots):
-    mesh = figure.data
-    corners = np.empty(len(mesh.loops), dtype=np.int32)
-    mesh.loops.foreach_get('vertex_index', corners)
-    if len(corners) != 3 * len(mesh.polygons):
-        raise SystemExit('the raw surface is not all triangles')
-    points = np.empty(len(mesh.vertices) * 3, dtype=np.float64)
-    mesh.vertices.foreach_get('co', points)
-    points = points.reshape(-1, 3)
-    starts = np.empty(len(mesh.polygons), dtype=np.int32)
-    mesh.polygons.foreach_get('loop_start', starts)
-    charts = np.empty(len(mesh.loops) * 2, dtype=np.float64)
-    mesh.uv_layers[0].data.foreach_get('uv', charts)
-    charts = charts.reshape(-1, 2)
-    faces = corners[starts[:, None] + np.arange(3)]
-    tree = BVHTree.FromPolygons(points.tolist(), faces.tolist())
-    found = np.empty((len(spots), 2), dtype=np.float64)
-    for first in range(0, len(spots), NEAREST_BATCH):
-        hits = [tree.find_nearest(spot) for spot in spots[first:first + NEAREST_BATCH].tolist()]
-        index = np.array([hit[2] for hit in hits])
-        spot = np.array([hit[0] for hit in hits])
-        a, b, c = (points[faces[index, k]] for k in range(3))
-        u, v, w = b - a, c - a, spot - a
-        uu, uv, vv, wu, wv = (np.einsum('ij,ij->i', p, q) for p, q in ((u, u), (u, v), (v, v), (w, u), (w, v)))
-        scale = np.maximum(uu * vv - uv * uv, 1e-30)
-        second, third = (vv * wu - uv * wv) / scale, (uu * wv - uv * wu) / scale
-        weights = np.stack((1.0 - second - third, second, third), axis=1)
-        found[first:first + NEAREST_BATCH] = np.einsum('ik,ikj->ij', weights, charts[starts[index][:, None] + np.arange(3)])
-    return found
+def baked(kind):
+    scene = bpy.context.scene
+    try:
+        bpy.ops.object.bake(type=kind)
+    except RuntimeError as problem:
+        if scene.cycles.device != 'GPU':
+            raise
+        say(f'the GPU {kind.lower()} bake failed ({str(problem).strip()[:160]}); baking on the CPU instead')
+        scene.cycles.device = 'CPU'
+        bpy.ops.object.bake(type=kind)
 
 
-def sampled(image, charts):
-    pixels = grid(image)
-    tall, wide = pixels.shape[0] // NATIVE_SHRINK, pixels.shape[1] // NATIVE_SHRINK
-    small = pixels[:tall * NATIVE_SHRINK, :wide * NATIVE_SHRINK].reshape(tall, NATIVE_SHRINK, wide, NATIVE_SHRINK, 4).mean(axis=(1, 3))
-    return small[np.clip((charts[:, 1] * tall).astype(int), 0, tall - 1), np.clip((charts[:, 0] * wide).astype(int), 0, wide - 1), :3]
+def rendered():
+    scene = bpy.context.scene
+    try:
+        bpy.ops.render.render(write_still=True)
+    except RuntimeError as problem:
+        if scene.cycles.device != 'GPU':
+            raise
+        say(f'the GPU render failed ({str(problem).strip()[:160]}); rendering on the CPU instead')
+        scene.cycles.device = 'CPU'
+        bpy.ops.render.render(write_still=True)
 
 
-def spread(values, known, fill):
-    for _ in range(GUTTER):
-        total, count = np.zeros_like(values), np.zeros(known.shape, dtype=np.float32)
-        for down, across in ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)):
-            near = np.roll(known, (down, across), (0, 1))
-            total += np.roll(values, (down, across), (0, 1)) * near[:, :, None]
-            count += near
-        grown = ~known & (count > 0)
-        values[grown] = total[grown] / count[grown][:, None]
-        known = known | grown
-    values[~known] = fill
-    return values
+def emitter(name, build):
+    material = bpy.data.materials.new(name)
+    material.use_nodes = True
+    tree = material.node_tree
+    tree.nodes.clear()
+    lit(tree, build(tree))
+    return material
+
+
+def unseen(tree):
+    place = tree.nodes.new('ShaderNodeNewGeometry')
+    front = tree.nodes.new('ShaderNodeMath')
+    front.operation = 'SUBTRACT'
+    front.inputs[0].default_value = 1.0
+    tree.links.new(place.outputs['Backfacing'], front.inputs[1])
+    return front.outputs[0]
+
+
+def dressed(obj, material):
+    obj.data.materials.clear()
+    obj.data.materials.append(material)
+    obj.data.polygons.foreach_set('material_index', [0] * len(obj.data.polygons))
+
+
+def surface_bake(figure, low, material, texture, space):
+    image = bpy.data.images.new(f'{material.name}_bake', texture, texture, alpha=False)
+    image.colorspace_settings.name = space
+    catch = bpy.data.materials.new(f'{material.name}_catch')
+    catch.use_nodes = True
+    node = catch.node_tree.nodes.new('ShaderNodeTexImage')
+    node.image = image
+    catch.node_tree.nodes.active = node
+    dressed(figure, material)
+    dressed(low, catch)
+    activate(low, [figure])
+    baked('EMIT')
+    pixels = grid(image)[:, :, :3].copy()
+    bpy.data.images.remove(image)
+    return pixels
+
+
+def native_bake(figure, low, maps, texture):
+    settings = bpy.context.scene.render.bake
+    samples = bpy.context.scene.cycles.samples
+    settings.use_selected_to_active, settings.margin, settings.use_clear = True, 0, True
+    bpy.context.scene.cycles.samples = EMIT_SAMPLES
+    hit = surface_bake(figure, low, emitter('hit', unseen), texture, 'Non-Color')[:, :, 0] > HIT
+    colour = surface_bake(figure, low, emitter('colour', lambda tree: picture(tree, maps['colour'])), texture, 'sRGB')
+    finish = surface_bake(figure, low, emitter('finish', lambda tree: picture(tree, maps['finish'])), texture, 'Non-Color') if 'finish' in maps else None
+    bpy.context.scene.cycles.samples = samples
+    settings.margin = GUTTER
+    return hit, colour, finish
 
 
 def lay(image, values, channels):
@@ -858,10 +905,10 @@ def bake(figure, slab, low, maps, spec, folder, name):
     scene.render.bake.margin = GUTTER
     covered, spots = located(low, texture)
     seat = spots[:, 2] <= slab.dimensions.z + 1e-4 if slab else np.zeros(len(spots), dtype=bool)
-    charts = nearest_texels(figure, spots)
-    colour = sampled(maps['colour'], charts)
-    unpainted = colour.max(axis=1) <= UNPAINTED
-    finish = sampled(maps['finish'], charts)[:, 1:] if 'finish' in maps else np.tile(np.array((DEFAULT_ROUGHNESS, 0.0), dtype=np.float32), (len(spots), 1))
+    hit, colour_bake, finish_bake = native_bake(figure, low, maps, texture)
+    colour = colour_bake[covered]
+    unpainted = ~hit[covered] | (colour.max(axis=1) <= UNPAINTED)
+    finish = finish_bake[covered][:, 1:] if finish_bake is not None else np.tile(np.array((DEFAULT_ROUGHNESS, 0.0), dtype=np.float32), (len(spots), 1))
     colour, finish, native = styled(colour, finish, ~unpainted & ~seat, look)
     body = ~unpainted & ~seat
     usual_colour = np.median(colour[body], axis=0) if body.any() else np.array((0.5, 0.5, 0.5))
@@ -872,11 +919,12 @@ def bake(figure, slab, low, maps, spec, folder, name):
     painted[covered] = ~unpainted | seat
     sheet = np.zeros((texture, texture, 3), dtype=np.float32)
     sheet[covered] = colour
-    colour_sheet = spread(sheet, painted, usual_colour)
+    colour_sheet = texels.pulled(sheet, painted, usual_colour)
     sheet = np.zeros((texture, texture, 2), dtype=np.float32)
     sheet[covered] = finish
-    finish_sheet = spread(sheet, painted, usual_finish)
-    say(f'{name}: colour and finish of {int(covered.sum())} texels read from the nearest point of the raw surface, {int(covered.sum() - painted.sum())} unpainted there and filled from their neighbours; bake device {device}')
+    finish_sheet = texels.pulled(sheet, painted, usual_finish)
+    del sheet, colour_bake, finish_bake
+    say(f'{name}: colour and finish of {int(covered.sum())} texels baked from the raw surface, {int(covered.sum() - painted.sum())} missed or unpainted there and filled from their neighbours; bake device {device if scene.cycles.device == "GPU" else "CPU"}')
     surface = bpy.data.materials.new(name)
     surface.use_nodes = True
     tree = surface.node_tree
@@ -899,7 +947,7 @@ def bake(figure, slab, low, maps, spec, folder, name):
                 obj.data.materials.clear()
                 obj.data.materials.append(carved(name, maps, obj is slab) if kind == 'NORMAL' else shaded(name))
             activate(low, sources)
-            bpy.ops.object.bake(type=kind)
+            baked(kind)
             missed = patch_misses(image, FLAT_NORMAL if kind == 'NORMAL' else None, covered)
             say(f'{name}{tail}: {texture}px, {missed} of {int(covered.sum())} surface texels the bake rays missed or struck from behind')
         if channel == 'finish':
@@ -924,10 +972,10 @@ def bake(figure, slab, low, maps, spec, folder, name):
     return files, native
 
 
-def studio():
+def studio(side, samples):
     scene = bpy.context.scene
-    scene.cycles.samples = VIEW_SAMPLES
-    scene.render.resolution_x, scene.render.resolution_y = VIEW_SIDE, VIEW_SIDE
+    scene.cycles.samples = samples
+    scene.render.resolution_x, scene.render.resolution_y = side, side
     scene.render.image_settings.file_format = 'JPEG'
     scene.render.image_settings.quality = 90
     world = bpy.data.worlds.new('studio')
@@ -958,7 +1006,7 @@ def floor(reach):
     return obj
 
 
-def portraits(camera, low, hidden, least, most, folder, name):
+def portraits(camera, low, hidden, least, most, folder, name, shots=VIEWS):
     scene = bpy.context.scene
     for obj in hidden:
         obj.hide_render = True
@@ -969,14 +1017,14 @@ def portraits(camera, low, hidden, least, most, folder, name):
     distance = reach / math.sin(math.atan(18.0 / VIEW_LENS)) * VIEW_FIT
     camera.data.clip_start, camera.data.clip_end = distance * 0.05, distance * 40
     made = []
-    for view, turn, rise, zoom, aim in VIEWS:
+    for view, turn, rise, zoom, aim in shots:
         yaw, pitch = math.radians(turn), math.radians(rise)
         camera.data.lens = VIEW_LENS * zoom
         camera.location = centre + distance * Vector((math.sin(yaw) * math.cos(pitch), -math.cos(yaw) * math.cos(pitch), math.sin(pitch)))
         target = Vector((centre.x, centre.y, least.z + aim * (most.z - least.z)))
         camera.rotation_euler = (target - camera.location).to_track_quat('-Z', 'Y').to_euler()
         scene.render.filepath = os.path.join(folder, f'{name}_{view}.jpg')
-        bpy.ops.render.render(write_still=True)
+        rendered()
         made.append(f'{name}_{view}.jpg')
     return made
 
@@ -1063,9 +1111,11 @@ def main():
     activate(low)
     bpy.ops.export_scene.gltf(filepath=os.path.join(out, f'{name}.glb'), export_format='GLB', use_selection=True, export_yup=True, export_normals=True, export_texcoords=True, export_materials='EXPORT', export_image_format='AUTO', export_jpeg_quality=COLOUR_QUALITY)
     views = []
-    if spec.get('views'):
+    mode = spec.get('views_mode') or ('all' if spec.get('views') else 'none')
+    if spec.get('views') and mode in VIEW_MODES:
         os.makedirs(spec['views'], exist_ok=True)
-        views = portraits(studio(), low, [high] + ([slab] if slab else []), least, most, spec['views'], name)
+        side, samples, shots = VIEW_MODES[mode]
+        views = portraits(studio(side, samples), low, [high] + ([slab] if slab else []), least, most, spec['views'], name, shots)
     card = {
         'name': name, 'source': spec['source'], 'passed': not problems, 'problems': problems, 'warnings': warnings,
         'triangles': report['triangles'], 'triangleBudget': spec['tris'], 'vertices': report['vertices'], 'solids': report['solids'],

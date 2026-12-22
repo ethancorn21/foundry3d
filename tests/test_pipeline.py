@@ -142,7 +142,7 @@ def test_empty_mask_is_refused(tmp_path):
 
 
 def test_studio_prompt_wraps_unless_raw():
-    assert studio_prompt('a jug.').startswith('a jug. Studio product photograph')
+    assert studio_prompt('a jug.').startswith('a jug. Studio product photo')
     assert studio_prompt(' a jug ', raw=True) == 'a jug'
     assert slug('Ornate Roman terracotta oil-lamp, with relief handle!') == 'ornate-roman-terracotta-oil-lamp-with'
 

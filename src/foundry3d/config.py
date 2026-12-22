@@ -37,8 +37,9 @@ BLENDER_CANDIDATES = (
 PYTHON_CANDIDATES = ('venv/bin/python', '.venv/bin/python', '../venv/bin/python', '../.venv/bin/python', 'venv/Scripts/python.exe', '../python_embeded/python.exe')
 SETTINGS = (
     'comfyui_dir', 'comfyui_python', 'comfy_url', 'comfy_port', 'blender', 'models_dir', 'cache_dir', 'output_dir', 'remote_cmd',
-    'gpu', 'remote_host', 'remote_port', 'remote_dir', 'remote_bin', 'remote_url', 'remote_token',
+    'gpu', 'remote_host', 'remote_port', 'remote_dir', 'remote_bin', 'remote_url', 'remote_token', 'comfy_idle',
 )
+COMFY_IDLE = 600
 REMOTE_KEYS = ('remote_host', 'remote_port', 'remote_dir', 'remote_bin', 'remote_url', 'remote_token')
 SECRET_KEYS = ('remote_token',)
 TRIMMED_KEYS = ('gpu', 'remote_host', 'remote_dir', 'remote_bin', 'remote_token')
@@ -62,6 +63,7 @@ class Config:
     remote_bin: str | None = None
     remote_url: str | None = None
     remote_token: str | None = field(default=None, repr=False)
+    comfy_idle: int = COMFY_IDLE
     sources: dict = field(default_factory=dict, compare=False)
 
     @property
@@ -99,6 +101,8 @@ def _coerce(key, value):
         return Path(os.path.abspath(Path(value).expanduser()))
     if key in ('comfy_port', 'remote_port'):
         return int(value)
+    if key == 'comfy_idle':
+        return max(0, int(value))
     if key in ('comfy_url', 'remote_url'):
         return str(value).strip().rstrip('/')
     if key == 'remote_cmd':

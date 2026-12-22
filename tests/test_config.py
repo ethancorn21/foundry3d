@@ -66,11 +66,17 @@ def test_relative_paths_become_absolute(tmp_path, monkeypatch):
     assert config.cache_dir == tmp_path / 'work' / 'cache'
 
 
+PERSONAL = ('/opt/llm', 'aibox', '10.0.10.', '/home/ethan', '/home/claude')
+
+
 def test_no_machine_specific_paths_in_the_package():
     package = Path(__file__).parent.parent / 'src' / 'foundry3d'
-    for path in package.rglob('*.py'):
-        text = path.read_text()
-        assert '/opt/llm' not in text and 'aibox' not in text, path
+    shipped = [path for path in package.rglob('*') if path.is_file() and '__pycache__' not in path.parts and path.suffix != '.pyc']
+    assert any(path.name == 'index.html' for path in shipped) and any(path.suffix == '.py' for path in shipped)
+    for path in shipped:
+        text = path.read_bytes().decode('utf-8', errors='replace')
+        for marker in PERSONAL:
+            assert marker not in text, (path, marker)
 
 
 def test_overrides_return_a_new_config():

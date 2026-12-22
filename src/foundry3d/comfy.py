@@ -21,6 +21,10 @@ from .errors import ComfyError, ConfigError
 START_TIMEOUT = 300
 RUN_TIMEOUT = 3600
 POLL = 1.0
+IDLE_CHECK = 15.0
+PRESSURE_FREE_MB = 4096
+SMI = 'nvidia-smi'
+SMI_TIMEOUT = 15
 NODE_PACK = Path(__file__).parent / 'comfy_nodes'
 
 
@@ -215,12 +219,58 @@ def node_files(entry: dict, node: str, suffixes: tuple[str, ...]) -> list[dict]:
     return saved_files({'outputs': {node: (entry.get('outputs') or {}).get(node) or {}}}, suffixes)
 
 
+def first_device(visible: str | None) -> str | None:
+    first = str(visible or '').split(',')[0].strip()
+    return first or None
+
+
+def smi_table(runner, kind: str, columns: str) -> list[list[str]] | None:
+    try:
+        done = runner([SMI, f'--query-{kind}={columns}', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=SMI_TIMEOUT)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if getattr(done, 'returncode', 1) != 0:
+        return None
+    return [[cell.strip() for cell in line.split(',')] for line in str(done.stdout or '').splitlines() if line.strip()]
+
+
+def megabytes(text) -> float | None:
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def target_card(cards: list[list[str]], wanted) -> list[str] | None:
+    cards = [card for card in cards if len(card) >= 3]
+    if wanted is None:
+        return next((card for card in cards if card[0] == '0'), cards[0] if cards else None)
+    wanted = str(wanted).strip()
+    for card in cards:
+        if wanted in (card[0], card[1]) or wanted.startswith('GPU-') and card[1].startswith(wanted):
+            return card
+    return None
+
+
+def gpu_under_pressure(gpu_index: int | str | None, own_pids: set[int], min_free_mb: int = PRESSURE_FREE_MB, runner=subprocess.run) -> bool:
+    wanted = gpu_index if gpu_index is not None else first_device(os.environ.get('CUDA_VISIBLE_DEVICES'))
+    card = target_card(smi_table(runner, 'gpu', 'index,uuid,memory.free') or [], wanted)
+    free = megabytes(card[2]) if card else None
+    if free is None or free >= min_free_mb:
+        return False
+    for row in smi_table(runner, 'compute-apps', 'gpu_uuid,pid,used_memory') or []:
+        if len(row) >= 2 and row[0] == card[1] and row[1].isdigit() and int(row[1]) not in own_pids:
+            return True
+    return False
+
+
 class ManagedComfy:
     def __init__(self, config: Config, work: Path, log=None):
         if not config.comfyui_dir or not (config.comfyui_dir / 'main.py').is_file():
             raise ConfigError('ComfyUI was not found. Set FOUNDRY3D_COMFYUI_DIR to a ComfyUI checkout, or pass --comfy-url for a running server. `foundry3d doctor` shows what was detected.')
         self.config, self.work, self.log = config, Path(work).absolute(), log or (lambda text: None)
         self.proc = None
+        self.gpu = None
         self.url = f'http://127.0.0.1:{config.comfy_port}'
 
     def failure(self) -> str | None:
@@ -248,7 +298,12 @@ class ManagedComfy:
                 env['CUDA_VISIBLE_DEVICES'] = str(best['index'])
                 env.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
                 self.log(f"using GPU {best['index']} ({best['name']}, {best['free_gb']} GB free)")
+        self.gpu = first_device(env.get('CUDA_VISIBLE_DEVICES'))
         return env
+
+    @property
+    def pids(self) -> set[int]:
+        return {self.proc.pid} if self.proc else set()
 
     def start(self) -> ComfyClient:
         for sub in ('output', 'temp', 'user', 'input'):
@@ -291,30 +346,123 @@ class ManagedComfy:
 
 
 class ComfySession:
-    def __init__(self, config: Config, log=None):
-        self.config, self.log = config, log or (lambda text: None)
+    def __init__(self, config: Config, log=None, keep_warm: bool = False, check_interval: float = IDLE_CHECK, clock=time.monotonic, pressure=None):
+        self.config = config
+        self.quiet = log or (lambda text: None)
+        self.log = self.quiet
+        self.keep_warm = keep_warm
+        self.check_interval, self.clock = check_interval, clock
+        self.pressure = pressure or gpu_under_pressure
         self.managed = None
         self.client = None
+        self.busy = False
+        self.lent = 0
+        self.last_used = clock()
+        self.lock = threading.RLock()
+        self.ended = threading.Event()
+        self.watchdog = None
 
-    def get(self) -> ComfyClient:
-        if self.client:
+    @property
+    def warm(self) -> bool:
+        return self.keep_warm and not self.config.comfy_url and self.config.comfy_idle > 0 and not self.ended.is_set()
+
+    @property
+    def running(self) -> bool:
+        return self.managed is not None
+
+    def get(self, log=None) -> ComfyClient:
+        with self.lock:
+            self.busy = True
+            if log:
+                self.log = log
+            if self.managed and self.managed.failure():
+                self.log('ComfyUI had stopped; starting it again')
+                self.stop_managed()
+            if self.client:
+                return self.client
+            if self.config.comfy_url:
+                client = ComfyClient(self.config.comfy_url)
+                try:
+                    client.system_stats()
+                except (OSError, ValueError) as problem:
+                    raise ComfyError(f'no ComfyUI server answered at {self.config.comfy_url}: {problem}') from problem
+                self.client = client
+            else:
+                managed = ManagedComfy(self.config, self.config.cache_dir / 'comfy', lambda text: self.log(text))
+                self.client = managed.start()
+                self.managed = managed
+                if self.warm:
+                    self.watch()
             return self.client
-        if self.config.comfy_url:
-            client = ComfyClient(self.config.comfy_url)
-            try:
-                client.system_stats()
-            except (OSError, ValueError) as problem:
-                raise ComfyError(f'no ComfyUI server answered at {self.config.comfy_url}: {problem}') from problem
-            self.client = client
-        else:
-            self.managed = ManagedComfy(self.config, self.config.cache_dir / 'comfy', self.log)
-            self.client = self.managed.start()
-        return self.client
 
     def close(self):
-        if self.managed:
-            self.managed.stop()
-        self.managed = self.client = None
+        with self.lock:
+            self.busy = False
+            self.last_used = self.clock()
+            self.log = self.quiet
+            if self.warm and self.managed:
+                return
+            self.stop_managed()
+
+    release = close
+
+    @contextlib.contextmanager
+    def finishing(self):
+        with self.lock:
+            self.lent += 1
+        try:
+            yield self
+        finally:
+            with self.lock:
+                self.lent -= 1
+                self.last_used = self.clock()
+
+    def stop_managed(self):
+        managed, self.managed, self.client = self.managed, None, None
+        if managed:
+            managed.stop()
+
+    def tick(self) -> str | None:
+        with self.lock:
+            if self.busy or not self.managed:
+                return None
+            reason = f'idle for {self.config.comfy_idle}s' if self.clock() - self.last_used >= self.config.comfy_idle else None
+            gpu, pids, lent = self.managed.gpu, self.managed.pids | {os.getpid()}, self.lent > 0
+        if reason is None and not lent and self.pressure(gpu, pids):
+            reason = 'another program needs the GPU memory'
+        if reason is None:
+            return None
+        with self.lock:
+            if self.busy or not self.managed:
+                return None
+            self.log(f'stopping the warm ComfyUI: {reason}')
+            self.stop_managed()
+        return reason
+
+    def watch(self):
+        if self.watchdog:
+            return
+        self.watchdog = threading.Thread(target=self.patrol, name='foundry3d-comfy-idle', daemon=True)
+        self.watchdog.start()
+
+    def patrol(self):
+        while not self.ended.wait(self.check_interval):
+            try:
+                self.tick()
+            except Exception as problem:
+                self.log(f'the ComfyUI idle check failed: {problem}')
+            with self.lock:
+                if not self.managed:
+                    self.watchdog = None
+                    return
+        with self.lock:
+            self.watchdog = None
+
+    def shutdown(self):
+        self.ended.set()
+        with self.lock:
+            self.busy = False
+            self.stop_managed()
 
     def __enter__(self):
         return self

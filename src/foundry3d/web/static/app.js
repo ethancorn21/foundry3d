@@ -13,8 +13,20 @@ const memory = (() => {
   }
 })();
 
-const FINISHED = ['done', 'failed'];
+const FINISHED = ['done', 'failed', 'cancelled'];
+const LIVE = ['running', 'queued', 'awaiting_approval'];
 const COMPLETE = ['done', 'cached', 'skipped'];
+const WEIGHTS = { reference: 10, cutout: 2, camera: 1, vision: 2, shape: 38, decode: 6, texture: 24, finish: 17 };
+const MODES = [
+  { name: 'auto', label: 'Auto', review: false },
+  { name: 'review', label: 'Review image', review: true },
+];
+const QUALITIES = [
+  { name: 'draft', label: 'Draft', options: { tris: 10000, texture_res: 1024, voxels: 1024 } },
+  { name: 'standard', label: 'Standard', options: { tris: 15000, texture_res: 2048, voxels: 1536 } },
+  { name: 'high', label: 'High', options: { tris: 50000, texture_res: 2048, voxels: 1536 } },
+  { name: 'ultra', label: 'Ultra', options: { tris: 120000, texture_res: 4096, voxels: 1536 } },
+];
 const IMAGE_TYPES = /^image\/(png|jpeg|webp)$/;
 const PROMPT_MAX = 168;
 const ALERT_LINGER = 8000;
@@ -38,18 +50,23 @@ const SAY = {
   open: "Couldn't open that creation.",
   webgl: "3D preview isn't available in this browser.",
   load: 'Something went wrong. Reload to try again.',
+  connect: "Couldn't connect. Check the address and try again.",
+  switch: "Couldn't switch. Try again.",
 };
+const GPU_SAY = { ready: 'Ready', local: 'Not ready', remote: 'Offline' };
 
-const state = { upload: null, job: null, current: null, assets: [], asset: null, fed: 0, watching: false, building: false, progress: 0, timer: null, options: [], highlight: -1 };
-const status = { viewer: 'idle', asset: null, triangles: null, errors: [], warnings: [], build: 'idle', stage: null, stages: [], alert: null };
+const state = { upload: null, job: null, current: null, assets: [], asset: null, fed: 0, watching: false, building: false, progress: 0, timer: null, source: null, options: [], highlight: -1, mode: MODES[0], quality: QUALITIES[1], acting: false };
+const status = { viewer: 'idle', asset: null, triangles: null, errors: [], warnings: [], build: 'idle', stage: null, stages: [], alert: null, gpu: null };
+const gpu = { info: null, pane: 'local', busy: false, chosen: false, opener: null };
 window.foundry3d = status;
 window.addEventListener('error', (event) => status.errors.push(String(event.message)));
 window.addEventListener('unhandledrejection', (event) => status.errors.push(String(event.reason?.message || event.reason)));
 
 class Refused extends Error {
-  constructor(code) {
+  constructor(code, detail = '') {
     super(`request refused (${code})`);
     this.code = code;
+    this.detail = detail;
   }
 }
 
@@ -92,7 +109,7 @@ async function api(path, body) {
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
     if (payload.error) status.warnings.push(String(payload.error));
-    throw new Refused(response.status);
+    throw new Refused(response.status, payload.error ? String(payload.error) : '');
   }
   return payload;
 }
@@ -257,6 +274,7 @@ function takeFile(file) {
     $('image-chip').hidden = false;
     $('prompt').hidden = true;
     $('material-input').readOnly = true;
+    $('mode-toggle').hidden = true;
     $('create').classList.add('with-image');
     if (!presetFor($('material-input').value)) setMaterial('');
     say(null);
@@ -272,6 +290,7 @@ function clearImage() {
   $('image-chip').hidden = true;
   $('prompt').hidden = false;
   $('material-input').readOnly = false;
+  $('mode-toggle').hidden = false;
   $('create').classList.remove('with-image');
   growPrompt();
   $('prompt').focus();
@@ -281,6 +300,19 @@ function busy(on) {
   $('go').disabled = on;
   $('go').textContent = on ? 'Creating…' : 'Create';
   $('create').classList.toggle('busy', on);
+  if (!on) review(null);
+}
+
+function weighted(stages) {
+  let total = 0;
+  let reached = 0;
+  for (const stage of stages) {
+    const weight = WEIGHTS[stage.key] ?? 1;
+    total += weight;
+    if (COMPLETE.includes(stage.status)) reached += weight;
+    else if (stage.status === 'running') reached += weight * Math.min(Math.max(stage.progress ?? 0.04, 0.02), 0.97);
+  }
+  return total ? reached / total : 0;
 }
 
 function progress(job) {
@@ -288,19 +320,74 @@ function progress(job) {
   bar.hidden = false;
   const waiting = job.status === 'queued' || !job.stages?.length;
   bar.classList.toggle('waiting', waiting);
+  bar.classList.toggle('live', job.status === 'running');
   if (waiting) return;
-  const stages = job.stages;
-  const complete = stages.filter((stage) => COMPLETE.includes(stage.status)).length;
-  const now = stages.find((stage) => stage.status === 'running');
-  const partial = now ? Math.min(Math.max(now.progress ?? 0.1, 0.05), 0.95) : 0;
-  const share = job.status === 'done' ? 1 : (complete + partial) / stages.length;
+  const share = job.status === 'done' ? 1 : weighted(job.stages);
   state.progress = Math.max(state.progress, Math.min(share, 1));
   bar.firstElementChild.style.width = `${(state.progress * 100).toFixed(1)}%`;
 }
 
+function review(job) {
+  const pausing = Boolean(job) && job.status === 'awaiting_approval';
+  $('approval').hidden = !pausing;
+  $('create').classList.toggle('reviewing', pausing);
+  for (const ident of ['approval-continue', 'approval-retry', 'approval-cancel']) $(ident).disabled = state.acting;
+  if (pausing && !$('approval').contains(document.activeElement)) $('approval-continue').focus({ preventScroll: true });
+}
+
+async function act(verb) {
+  const ident = state.job;
+  if (!ident || state.acting) return;
+  state.acting = true;
+  review({ status: 'awaiting_approval' });
+  try {
+    const job = await api(`/api/jobs/${ident}/${verb}`, {});
+    if (verb === 'retry') state.progress = 0;
+    state.acting = false;
+    onJob(job);
+  } catch (problem) {
+    note(problem);
+    state.acting = false;
+    say(problem.code === 0 ? SAY.offline : SAY.start);
+    review({ status: 'awaiting_approval' });
+  }
+}
+
+function paintMode() {
+  $('mode-label').textContent = state.mode.label;
+  $('mode-toggle').setAttribute('aria-pressed', String(state.mode.review));
+  $('mode-toggle').classList.toggle('on', state.mode.review);
+}
+
+function paintQuality() {
+  const rank = QUALITIES.indexOf(state.quality);
+  $('quality-label').textContent = state.quality.label;
+  $('quality-toggle').dataset.level = state.quality.name;
+  [...$('quality-level').children].forEach((bar, index) => bar.classList.toggle('lit', index <= rank));
+}
+
+function cycleMode() {
+  state.mode = MODES[(MODES.indexOf(state.mode) + 1) % MODES.length];
+  memory.setItem('foundry3d.mode', state.mode.name);
+  paintMode();
+}
+
+function cycleQuality() {
+  state.quality = QUALITIES[(QUALITIES.indexOf(state.quality) + 1) % QUALITIES.length];
+  memory.setItem('foundry3d.quality', state.quality.name);
+  paintQuality();
+}
+
+function restoreToggles() {
+  state.mode = MODES.find((mode) => mode.name === memory.getItem('foundry3d.mode')) || MODES[0];
+  state.quality = QUALITIES.find((quality) => quality.name === memory.getItem('foundry3d.quality')) || QUALITIES[1];
+  paintMode();
+  paintQuality();
+}
+
 function endProgress() {
   const bar = $('progress-bar');
-  bar.classList.remove('waiting');
+  bar.classList.remove('waiting', 'live');
   bar.firstElementChild.style.width = '100%';
   window.setTimeout(() => {
     if (state.job) return;
@@ -344,6 +431,7 @@ function watch(job) {
     return;
   }
   const source = new EventSource(`/api/jobs/${job.id}/events`);
+  state.source = source;
   source.onmessage = (event) => {
     const heard = JSON.parse(event.data);
     if (FINISHED.includes(heard.status)) source.close();
@@ -358,6 +446,7 @@ function watch(job) {
 function onJob(job) {
   if (state.job !== job.id) return;
   progress(job);
+  review(job);
   feed(job);
   if (FINISHED.includes(job.status)) finish(job).catch(note);
 }
@@ -468,9 +557,10 @@ async function submit(event) {
   busy(true);
   state.progress = 0;
   progress({ status: 'queued', stages: [] });
+  const quality = state.quality.options;
   const body = state.upload
-    ? { prompt: null, image: state.upload, options: { material: chosenMaterial().material } }
-    : { prompt, image: null, options: chosenMaterial() };
+    ? { prompt: null, image: state.upload, options: { material: chosenMaterial().material, ...quality } }
+    : { prompt, image: null, approve_image: state.mode.review, options: { ...chosenMaterial(), ...quality } };
   try {
     watch(await api('/api/jobs', body));
   } catch (problem) {
@@ -481,23 +571,254 @@ async function submit(event) {
   }
 }
 
-async function start() {
-  restoreMaterial();
-  growPrompt();
-  if (!viewer) say(SAY.webgl, true);
+function remote(info) {
+  return Boolean(info) && info.mode !== 'local';
+}
+
+function markGpu(info) {
+  gpu.info = info;
+  status.gpu = info ? { mode: info.mode, ready: Boolean(info.ready) } : null;
+  $('settings-dot').hidden = !info || Boolean(info.ready);
+}
+
+async function checkGpu() {
+  try {
+    markGpu(await api('/api/settings/gpu'));
+  } catch (problem) {
+    note(problem);
+  }
+}
+
+function settingsOpen() {
+  return !$('settings-modal').hidden;
+}
+
+function gpuName(card) {
+  return `${card.name} (${card.total_gb} GB)`;
+}
+
+function settingsError(text) {
+  $('settings-error').hidden = !text;
+  $('settings-error').textContent = text || '';
+}
+
+function chosenGpu() {
+  return $('local-gpu-select').hidden ? 'auto' : $('local-gpu-select').value;
+}
+
+function offerLocal() {
+  const info = gpu.info;
+  const changed = !$('local-gpu-select').hidden && chosenGpu() !== (info?.gpu || 'auto');
+  $('local-save').hidden = !(remote(info) || changed);
+}
+
+function showPane(pane) {
+  gpu.pane = pane;
+  $('mode-local').setAttribute('aria-pressed', String(pane === 'local'));
+  $('mode-remote').setAttribute('aria-pressed', String(pane === 'remote'));
+  $('pane-local').hidden = pane !== 'local';
+  $('pane-remote').hidden = pane !== 'remote';
+  settingsError(null);
+  offerLocal();
+}
+
+function fillSettings(info) {
+  const cards = info.gpus || [];
+  const pill = $('settings-status');
+  pill.textContent = info.ready ? GPU_SAY.ready : remote(info) ? GPU_SAY.remote : GPU_SAY.local;
+  pill.className = `pill ${info.ready ? 'ok' : 'off'}`;
+  $('local-gpu-single').hidden = cards.length !== 1;
+  $('local-gpu-single').textContent = cards.length === 1 ? gpuName(cards[0]) : '';
+  $('local-gpu-none').hidden = cards.length > 0;
+  const select = $('local-gpu-select');
+  select.hidden = cards.length < 2;
+  select.replaceChildren(
+    element('option', { value: 'auto', textContent: 'Auto (most free memory)' }),
+    ...cards.map((card) => element('option', { value: String(card.index), textContent: `GPU ${card.index} · ${gpuName(card)}` })),
+  );
+  select.value = cards.some((card) => String(card.index) === info.gpu) ? info.gpu : 'auto';
+  const where = remote(info) ? [info.hostname || info.target, info.active_gpu].filter(Boolean).join(' · ') : '';
+  $('remote-active').hidden = !where;
+  $('remote-active').textContent = where;
+  $('remote-disconnect').hidden = !info.can_disconnect;
+  if (remote(info) && !$('remote-target').value && document.activeElement !== $('remote-target')) $('remote-target').value = info.target || '';
+  offerLocal();
+}
+
+function focusSettings() {
+  const pick = gpu.pane === 'remote'
+    ? [$('remote-target')]
+    : [$('local-gpu-select'), $('local-save'), $('mode-local')];
+  pick.find((node) => !node.hidden)?.focus();
+}
+
+async function openSettings() {
+  if (settingsOpen()) return;
+  gpu.opener = document.activeElement;
+  gpu.chosen = false;
+  $('remote-target').value = remote(gpu.info) ? gpu.info.target || '' : '';
+  $('remote-code').value = '';
+  if (gpu.info) fillSettings(gpu.info);
+  showPane(remote(gpu.info) ? 'remote' : 'local');
+  $('settings-modal').hidden = false;
+  $('settings-open').setAttribute('aria-expanded', 'true');
+  focusSettings();
+  try {
+    const info = await api('/api/settings/gpu');
+    markGpu(info);
+    if (!settingsOpen() || gpu.busy) return;
+    fillSettings(info);
+    if (!gpu.chosen && (gpu.pane === 'remote') !== remote(info)) {
+      showPane(remote(info) ? 'remote' : 'local');
+      focusSettings();
+    }
+  } catch (problem) {
+    note(problem);
+    if (!settingsOpen()) return;
+    $('settings-status').textContent = GPU_SAY.remote;
+    $('settings-status').className = 'pill off';
+  }
+}
+
+function closeSettings() {
+  if (!settingsOpen()) return;
+  $('settings-modal').hidden = true;
+  $('settings-open').setAttribute('aria-expanded', 'false');
+  const back = gpu.opener && document.contains(gpu.opener) ? gpu.opener : $('settings-open');
+  gpu.opener = null;
+  back.focus();
+}
+
+function pickPane(pane) {
+  gpu.chosen = true;
+  showPane(pane);
+  focusSettings();
+}
+
+function trapFocus(event) {
+  const stops = [...$('settings-modal').querySelectorAll('button, input, select')].filter((node) => !node.disabled && node.getClientRects().length > 0);
+  if (!stops.length) return;
+  const first = stops[0];
+  const last = stops[stops.length - 1];
+  if (event.shiftKey && document.activeElement === first) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && document.activeElement === last) {
+    event.preventDefault();
+    first.focus();
+  } else if (!$('settings-modal').contains(document.activeElement)) {
+    event.preventDefault();
+    first.focus();
+  }
+}
+
+function settingsKeys(event) {
+  if (!settingsOpen()) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    if (!gpu.busy) closeSettings();
+  } else if (event.key === 'Tab') {
+    trapFocus(event);
+  }
+}
+
+function stopWatching() {
+  window.clearTimeout(state.timer);
+  state.source?.close();
+  state.source = null;
+  state.job = null;
+  state.watching = state.building = false;
+  status.build = 'idle';
+  busy(false);
+  $('progress-bar').hidden = true;
+  $('progress-bar').firstElementChild.style.width = '0%';
+}
+
+async function switched() {
+  stopWatching();
+  materializer?.cancel();
+  viewer?.clear();
+  state.asset = null;
+  state.current = null;
+  status.asset = null;
+  status.triangles = null;
+  $('download').hidden = true;
+  delete $('alert-close').dataset.job;
+  say(null);
+  await loadLibrary(null);
+}
+
+async function switchGpu(body, button, working) {
+  const buttons = [$('remote-connect'), $('remote-disconnect'), $('local-save')];
+  const label = button.textContent;
+  gpu.busy = true;
+  for (const node of buttons) node.disabled = true;
+  button.textContent = working;
+  settingsError(null);
+  let info = null;
+  try {
+    info = await api('/api/settings/gpu', body);
+  } catch (problem) {
+    note(problem);
+    const text = problem.detail || (problem.code === 0 ? SAY.offline : body.mode === 'remote' ? SAY.connect : SAY.switch);
+    if (gpu.pane === 'remote') settingsError(text);
+    else {
+      closeSettings();
+      say(text);
+    }
+  } finally {
+    gpu.busy = false;
+    for (const node of buttons) node.disabled = false;
+    button.textContent = label;
+  }
+  if (!info) return;
+  markGpu(info);
+  closeSettings();
+  await switched().catch((problem) => {
+    note(problem);
+    say(problem.code === 0 ? SAY.offline : SAY.load, true);
+  });
+}
+
+function connectRemote(event) {
+  event.preventDefault();
+  if (gpu.busy) return;
+  const target = $('remote-target').value.trim();
+  if (!target) {
+    settingsError('Enter the address of your GPU machine.');
+    $('remote-target').focus();
+    return;
+  }
+  const code = $('remote-code').value.trim();
+  switchGpu(code ? { mode: 'remote', target, code } : { mode: 'remote', target }, $('remote-connect'), 'Connecting…').catch(note);
+}
+
+function useLocal(button) {
+  if (gpu.busy) return;
+  switchGpu({ mode: 'local', gpu: chosenGpu() }, button, button === $('remote-disconnect') ? 'Disconnecting…' : 'Switching…').catch(note);
+}
+
+async function loadLibrary(wanted) {
   await refreshHistory();
-  const wanted = new URLSearchParams(window.location.search).get('asset') || memory.getItem('foundry3d.current');
   const first = state.assets.find((asset) => asset.name === wanted) || state.assets[0];
   if (first) await show(first.name);
   else status.viewer = viewer ? 'empty' : status.viewer;
   const { jobs } = await api('/api/jobs');
-  const live = jobs.find((job) => job.status === 'running' || job.status === 'queued');
+  const live = jobs.find((job) => LIVE.includes(job.status));
   const last = jobs[0];
   if (live) watch(live);
   else if (last?.status === 'failed' && memory.getItem('foundry3d.dismissed') !== last.id) {
     say(SAY.failed, true);
     $('alert-close').dataset.job = last.id;
   }
+}
+
+async function start() {
+  restoreMaterial();
+  restoreToggles();
+  growPrompt();
+  if (!viewer) say(SAY.webgl, true);
+  await loadLibrary(new URLSearchParams(window.location.search).get('asset') || memory.getItem('foundry3d.current'));
 }
 
 $('create').addEventListener('submit', submit);
@@ -548,12 +869,36 @@ document.addEventListener('pointerdown', (event) => {
   if (menuOpen() && !$('material-box').contains(event.target)) closeMenu();
 });
 
+$('mode-toggle').addEventListener('click', cycleMode);
+$('quality-toggle').addEventListener('click', cycleQuality);
+$('approval-continue').addEventListener('click', () => act('approve').catch(note));
+$('approval-retry').addEventListener('click', () => act('retry').catch(note));
+$('approval-cancel').addEventListener('click', () => act('cancel').catch(note));
+
 $('alert-close').addEventListener('click', () => {
   if ($('alert-close').dataset.job) memory.setItem('foundry3d.dismissed', $('alert-close').dataset.job);
   delete $('alert-close').dataset.job;
   say(null);
 });
 
+$('settings-open').addEventListener('click', () => openSettings().catch(note));
+$('settings-close').addEventListener('click', () => {
+  if (!gpu.busy) closeSettings();
+});
+$('settings-modal').addEventListener('click', (event) => {
+  if (event.target === $('settings-modal') && !gpu.busy) closeSettings();
+});
+document.addEventListener('keydown', settingsKeys);
+$('mode-local').addEventListener('click', () => pickPane('local'));
+$('mode-remote').addEventListener('click', () => pickPane('remote'));
+$('local-gpu-select').addEventListener('change', offerLocal);
+$('local-save').addEventListener('click', () => useLocal($('local-save')));
+$('remote-disconnect').addEventListener('click', () => useLocal($('remote-disconnect')));
+$('remote-form').addEventListener('submit', connectRemote);
+$('remote-target').addEventListener('input', () => settingsError(null));
+$('remote-code').addEventListener('input', () => settingsError(null));
+
+checkGpu();
 start().catch((problem) => {
   note(problem);
   say(problem.code === 0 ? SAY.offline : SAY.load, true);

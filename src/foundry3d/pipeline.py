@@ -11,12 +11,12 @@ from pathlib import Path
 from .comfy import ComfySession
 from .config import Config, load_config
 from .errors import FoundryError, QualityError
-from .finish_mesh import FinishSettings, finish_mesh, finish_outputs, verdict_of
-from .graphs import NODE_STAGES, STAGE_KEYS, STAGES, ShapeSettings
+from .finish_mesh import LEGACY_VIEWS, FinishSettings, finish_mesh, finish_outputs, verdict_of, views_mode
+from .graphs import NODE_SPANS, NODE_STAGES, SPANNED_STAGES, STAGE_KEYS, STAGES, ShapeSettings
 from .image_to_3d import image_to_3d
 from .inspect_glb import inspect_glb
 from .previews import BUILD_FILE, BUILD_FOLDER, BUILD_KINDS, BUILD_STAGE, alpha_box
-from .prompt_to_image import DEFAULT_NEGATIVE, prompt_to_image
+from .prompt_to_image import DEFAULT_NEGATIVE, ImageResult, prompt_to_image
 
 MANIFEST = 'asset.json'
 SLUG_WORDS = 6
@@ -51,7 +51,7 @@ class GenerateOptions:
     protect: str = 'thin'
     protect_strength: float = 0.5
     voxels: int = 1536
-    views: bool = True
+    views: bool | str = True
     force: bool = False
     strict: bool = False
 
@@ -67,6 +67,7 @@ class GenerateOptions:
             body.pop('material_prompt')
         if self.image:
             body['image'] = hashlib.sha1(Path(self.image).read_bytes()).hexdigest()
+        body['views'] = LEGACY_VIEWS.get(views_mode(self.views), views_mode(self.views))
         return hashlib.sha1(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
 
 
@@ -192,6 +193,7 @@ class StageTracker:
         self.current = None
         self.started = {}
         self.timings = {}
+        self.reached = {}
 
     def emit(self, stage, status, detail=None, progress=None):
         self.on_event({'stage': stage, 'index': STAGE_KEYS.index(stage), 'status': status, 'detail': detail, 'progress': progress, 'seconds': self.timings.get(stage)})
@@ -227,8 +229,19 @@ class StageTracker:
             return
         if progress is None:
             self.enter(stage, node)
-        elif stage == self.current:
-            self.emit(stage, 'running', node, round(progress, 3))
+        if stage != self.current:
+            return
+        span = NODE_SPANS.get(node)
+        if span:
+            self.advance(stage, node, span[0] + (span[1] - span[0]) * (progress or 0.0))
+        elif progress is not None and stage not in SPANNED_STAGES:
+            self.advance(stage, node, progress)
+
+    def advance(self, stage, node, progress):
+        reached = self.reached.get(stage, 0.0)
+        progress = round(min(max(progress, reached), 1.0), 3)
+        self.reached[stage] = progress
+        self.emit(stage, 'running', node, progress)
 
 
 class BuildRecord:
@@ -262,10 +275,13 @@ class BuildRecord:
 
 
 class Foundry:
-    def __init__(self, config: Config | None = None, on_log=None, **overrides):
+    def __init__(self, config: Config | None = None, on_log=None, session: ComfySession | None = None, **overrides):
         self.config = config.with_overrides(**overrides) if config else load_config(overrides)
         self.on_log = on_log or (lambda text: None)
-        self.session = ComfySession(self.config, self.on_log)
+        self.session = session or ComfySession(self.config, self.on_log)
+
+    def client(self):
+        return self.session.get(self.on_log)
 
     def close(self):
         self.session.close()
@@ -293,7 +309,7 @@ class Foundry:
                 continue
         return sorted(found, key=lambda asset: asset.created, reverse=True)
 
-    def generate(self, prompt: str | None = None, image=None, on_event=None, options: GenerateOptions | None = None, **settings) -> AssetResult:
+    def resolved(self, prompt, image, options: GenerateOptions | None, settings: dict) -> GenerateOptions:
         unknown = set(settings) - set(OPTION_NAMES)
         if unknown:
             raise TypeError(f"unknown option(s): {', '.join(sorted(unknown))}")
@@ -303,10 +319,33 @@ class Foundry:
         options = replace(options, material_prompt=(options.material_prompt or '').strip() or None)
         if options.image and options.material_prompt:
             raise ValueError('pick a material preset when starting from an image')
-        finish = options.finish_settings()
-        shape = options.shape_settings()
+        options.finish_settings()
+        options.shape_settings()
         if options.image and not Path(options.image).is_file():
             raise FoundryError(f'no picture at {options.image}')
+        return options
+
+    def reference(self, options: GenerateOptions) -> ImageResult:
+        return prompt_to_image(self.client, self.config.cache_dir, described(options), options.negative_prompt, options.seed, options.aspect, options.guidance, options.raw_prompt, options.force)
+
+    def generate_reference(self, prompt: str | None = None, image=None, on_event=None, options: GenerateOptions | None = None, **settings) -> ImageResult:
+        options = self.resolved(prompt, image, options, settings)
+        if not options.prompt:
+            raise ValueError('a reference picture is drawn from a text prompt, not an image')
+        tracker = StageTracker(on_event)
+        tracker.enter('reference')
+        try:
+            picture = self.reference(options)
+        except Exception as problem:
+            tracker.leave('failed', str(problem))
+            raise
+        tracker.leave('cached' if picture.cached else 'done')
+        return picture
+
+    def generate(self, prompt: str | None = None, image=None, on_event=None, options: GenerateOptions | None = None, **settings) -> AssetResult:
+        options = self.resolved(prompt, image, options, settings)
+        finish = options.finish_settings()
+        shape = options.shape_settings()
         key = options.request_key()
         root = Path(options.out_dir or self.config.output_dir).expanduser()
         name = options.name or slug(options.prompt or Path(options.image).stem)
@@ -331,7 +370,7 @@ class Foundry:
         try:
             if options.prompt:
                 tracker.enter('reference')
-                picture = prompt_to_image(self.session.get, self.config.cache_dir, described(options), options.negative_prompt, options.seed, options.aspect, options.guidance, options.raw_prompt, options.force)
+                picture = self.reference(options)
                 tracker.leave('cached' if picture.cached else 'done')
                 source_image = picture.path
             else:
@@ -342,7 +381,7 @@ class Foundry:
             shutil.copyfile(source_image, reference)
             build.add('reference', reference)
             tracker.enter('cutout')
-            raw = image_to_3d(self.session.get, self.config.cache_dir, source_image, shape, options.force, tracker.node, build.add, self.on_log)
+            raw = image_to_3d(self.client, self.config.cache_dir, source_image, shape, options.force, tracker.node, build.add, self.on_log)
             if raw.cached:
                 tracker.current = None
                 for stage in STAGE_KEYS[1:7]:
@@ -352,7 +391,8 @@ class Foundry:
             if not self.config.comfy_url:
                 self.session.close()
             tracker.enter('finish')
-            done = finish_mesh(self.config, raw.path, name, folder, finish, raw.digest, reference, self.on_log)
+            with self.session.finishing():
+                done = finish_mesh(self.config, raw.path, name, folder, finish, raw.digest, reference, self.on_log)
             tracker.leave()
             build.add('final', done.glb)
         except Exception as problem:

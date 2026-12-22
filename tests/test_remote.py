@@ -490,19 +490,37 @@ class Tunnel:
         self.stopped = True
 
 
-def test_serve_via_ssh_opens_a_tunnel_to_the_running_studio(monkeypatch, capsys):
+def test_serve_via_ssh_tunnels_to_a_spare_port_and_serves_the_studio_with_settings(monkeypatch):
     answers = iter([False, False, True])
     monkeypatch.setattr(remote, 'port_serving_foundry', lambda host, port, *a, **k: next(answers))
-    shell, opened = FakeShell(probe=probe_report(server_up=True)), []
+    monkeypatch.setattr(remote, 'free_port', lambda host='127.0.0.1': 45678)
+    shell, opened, served = FakeShell(probe=probe_report(server_up=True)), [], []
 
     def popen(command, **options):
         opened.append(Tunnel(command, **options))
         return opened[-1]
+
+    def serve(config, host, port, bridge=None, banner=None):
+        served.append((host, port, bridge.mode, bridge.upstream, bridge.target, banner))
+        return 0
     config = Config(remote_host='gpu-box', remote_port=7861, sources={})
-    assert remote.serve_via_ssh(config, '127.0.0.1', 7860, runner=shell, popen=popen, sleep=lambda seconds: None) == 0
-    assert opened[0].command == ['ssh', '-N', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', '-L', '127.0.0.1:7860:127.0.0.1:7861', 'gpu-box']
-    assert 'foundry3d  http://127.0.0.1:7860  (linked to gpu-box)' in capsys.readouterr().err
+    assert remote.serve_via_ssh(config, '127.0.0.1', 7860, runner=shell, popen=popen, sleep=lambda seconds: None, serve=serve) == 0
+    assert opened[0].command == ['ssh', '-N', '-o', 'BatchMode=yes', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=30', '-o', 'ServerAliveCountMax=3', '-L', '127.0.0.1:45678:127.0.0.1:7861', 'gpu-box']
+    assert served == [('127.0.0.1', 7860, 'ssh', ('http://127.0.0.1:45678', None), 'gpu-box', 'foundry3d  http://127.0.0.1:7860  (linked to gpu-box)')]
+    assert opened[0].stopped
     assert not any('serve' in script for script in shell.ssh_scripts()[1:])
+
+
+def test_serve_via_proxy_serves_the_studio_linked_to_the_paired_url(gated, monkeypatch):
+    monkeypatch.setattr(remote, 'port_serving_foundry', lambda *a, **k: False)
+    served = []
+
+    def serve(config, host, port, bridge=None, banner=None):
+        served.append((bridge.mode, bridge.upstream, bridge.status()['ready'], banner))
+        return 0
+    config = Config(remote_url=gated.url, remote_token=TOKEN, sources={})
+    assert remote.serve_via_proxy(config, '127.0.0.1', 7999, serve=serve) == 0
+    assert served == [('url', (gated.url, TOKEN), True, f'foundry3d  http://127.0.0.1:7999  (linked to {gated.url})')]
 
 
 def test_serve_via_ssh_reuses_a_live_local_studio(monkeypatch, capsys):
@@ -520,7 +538,167 @@ def test_serve_via_ssh_reports_a_tunnel_that_dies(monkeypatch):
         dead.returncode = 255
         return dead
     with pytest.raises(FoundryError, match='tunnel to gpu-box closed'):
-        remote.serve_via_ssh(Config(remote_host='gpu-box', sources={}), runner=FakeShell(probe=probe_report(server_up=True)), popen=popen, sleep=lambda s: None)
+        remote.serve_via_ssh(Config(remote_host='gpu-box', sources={}), runner=FakeShell(probe=probe_report(server_up=True)), popen=popen, sleep=lambda s: None, serve=lambda *a, **k: pytest.fail('nothing should be served'))
+
+
+def serve_in_background(server):
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return f'http://127.0.0.1:{server.server_address[1]}'
+
+
+@pytest.fixture
+def laptop(tmp_path):
+    made = []
+
+    def build(**bridge_options):
+        settings = Config(cache_dir=tmp_path / 'laptop-cache', output_dir=tmp_path / 'laptop', sources={})
+        bridge = remote.RemoteBridge(settings, gpus=lambda: [dict(card) for card in CARDS], **bridge_options)
+        server, studio = make_server(settings, '127.0.0.1', 0, foundry_factory=Blocking, bridge=bridge)
+        made.append(server)
+        return SimpleNamespace(url=serve_in_background(server), studio=studio, bridge=bridge)
+    yield build
+    for server in made:
+        server.shutdown()
+        server.server_close()
+
+
+def settings_of(base, headers=None):
+    status, _, body = call(base + '/api/settings/gpu', headers=headers)
+    assert status == 200
+    return json.loads(body)
+
+
+def switch(base, body):
+    status, _, reply = call(base + '/api/settings/gpu', body, {'Origin': base})
+    return status, json.loads(reply)
+
+
+def library_of(base) -> str:
+    return json.loads(call(base + '/api/presets')[2])['library']
+
+
+SETTINGS_KEYS = {'mode', 'ready', 'target', 'port', 'gpu', 'gpus', 'active_gpu', 'hostname', 'can_disconnect'}
+
+
+def test_settings_describe_this_machine_without_paths_or_secrets(laptop, tmp_path):
+    here = laptop()
+    info = settings_of(here.url)
+    assert set(info) == SETTINGS_KEYS
+    assert info['mode'] == 'local' and info['target'] is None and info['can_disconnect'] is False and info['gpu'] == 'auto'
+    assert info['gpus'] == CARDS and info['active_gpu'] == 'RTX 3090 (24.0 GB)' and info['ready'] is False and info['hostname']
+    assert str(tmp_path) not in json.dumps(info)
+
+
+def test_settings_pair_with_a_remote_studio_and_route_everything_there(gated, laptop):
+    here = laptop()
+    assert library_of(here.url).endswith('laptop')
+    assert switch(here.url, {'mode': 'remote', 'target': gated.url})[1] == {'error': 'Enter the pairing code shown on your GPU machine.'}
+    status, info = switch(here.url, {'mode': 'remote', 'target': gated.url, 'code': gated.gate.code})
+    assert status == 200 and info['mode'] == 'url' and info['target'] == gated.url and info['can_disconnect'] and info['ready']
+    assert TOKEN not in json.dumps(info)
+    saved = load_config(detect=False)
+    assert saved.remote_url == gated.url and saved.remote_token == TOKEN and stat.S_IMODE(home_config().stat().st_mode) == 0o600
+    assert library_of(here.url).endswith('library') and json.loads(call(here.url + '/api/assets')[2]) == {'assets': []}
+    status, _, body = call(here.url + '/api/jobs', {'prompt': 'a brass lantern'}, {'Origin': here.url})
+    assert status == 202
+    ident = json.loads(body)['id']
+    assert ident in gated.studio.jobs and ident not in here.studio.jobs
+    with urllib.request.urlopen(here.url + f'/api/jobs/{ident}/events', timeout=10) as stream:
+        event = read_event(stream)
+        while event['stages'][0]['status'] != 'running':
+            event = read_event(stream)
+        Blocking.release.set()
+        while event['status'] != 'failed':
+            event = read_event(stream)
+    assert event['error'] == 'stopped by the test'
+    again = settings_of(here.url)
+    assert again['mode'] == 'url' and again['can_disconnect'] and TOKEN not in json.dumps(again)
+    status, info = switch(here.url, {'mode': 'local', 'gpu': '2'})
+    assert status == 200 and info['mode'] == 'local' and info['gpu'] == '2' and info['active_gpu'] == 'RTX 4060 Ti (16.0 GB)' and not info['can_disconnect']
+    assert library_of(here.url).endswith('laptop') and here.studio.config.gpu == '2' and here.studio.config.remote_url is None
+    saved = load_config(detect=False)
+    assert saved.linked is None and saved.gpu == '2' and 'remote' not in home_config().read_text()
+    assert switch(here.url, {'mode': 'local', 'gpu': 'auto'})[1]['gpu'] == 'auto' and 'gpu' not in home_config().read_text()
+
+
+def test_settings_link_an_ssh_host_through_a_managed_tunnel(laptop, tmp_path, monkeypatch):
+    far_settings = Config(cache_dir=tmp_path / 'far-cache', output_dir=tmp_path / 'far', sources={})
+    far_server, _ = make_server(far_settings, '127.0.0.1', 0, foundry_factory=Blocking)
+    far = serve_in_background(far_server)
+    far_port = far_server.server_address[1]
+    monkeypatch.setattr(remote, 'free_port', lambda host='127.0.0.1': far_port)
+    shell, opened = FakeShell(probe=probe_report(server_up=True)), []
+
+    def popen(command, **options):
+        opened.append(Tunnel(command, **options))
+        return opened[-1]
+    try:
+        here = laptop(runner=shell, popen=popen, sleep=lambda seconds: None)
+        status, info = switch(here.url, {'mode': 'remote', 'target': 'gpu-box'})
+        assert status == 200, info
+        assert (info['mode'], info['target'], info['port'], info['hostname'], info['active_gpu'], info['ready']) == ('ssh', 'gpu-box', 7860, 'gpu-box-host', 'RTX 3090 (24.0 GB)', True)
+        assert opened[0].command[-3:] == ['-L', f'127.0.0.1:{far_port}:127.0.0.1:7860', 'gpu-box']
+        assert library_of(here.url) == library_of(far) and library_of(here.url).endswith('far')
+        assert load_config(detect=False).remote_host == 'gpu-box'
+        assert switch(here.url, {'mode': 'local'})[1]['mode'] == 'local' and opened[0].stopped
+        before = len(shell.calls)
+        for hostile in ('-oProxyCommand=touch pwned', 'gpu box', 'gpu-box;id'):
+            status, reply = switch(here.url, {'mode': 'remote', 'target': hostile})
+            assert status == 400 and 'SSH host' in reply['error'], hostile
+        assert len(shell.calls) == before
+    finally:
+        far_server.shutdown()
+        far_server.server_close()
+
+
+def test_settings_detect_a_bare_gpu_server_and_use_it_live(laptop, fake_comfy):
+    here = laptop()
+    status, info = switch(here.url, {'mode': 'remote', 'target': fake_comfy.url})
+    assert status == 200 and info['mode'] == 'comfy' and info['target'] == fake_comfy.url and info['ready'] and info['active_gpu'] == 'Test GPU (24.0 GB)'
+    assert here.studio.config.comfy_url == fake_comfy.url and load_config(detect=False).comfy_url == fake_comfy.url
+    assert here.bridge.upstream is None and library_of(here.url).endswith('laptop')
+    status, reply = switch(here.url, {'mode': 'remote', 'target': 'http://127.0.0.1:9'})
+    assert status == 400 and reply['error'] == 'Could not reach a foundry3d or GPU server at that address.'
+    assert switch(here.url, {'mode': 'remote', 'target': ''})[0] == 400 and switch(here.url, {'mode': 'elsewhere'})[0] == 400
+    assert call(here.url + '/api/settings/gpu', {'mode': 'local'}, {'Origin': 'https://elsewhere.example'})[0] == 403
+    assert switch(here.url, {'mode': 'local'})[1]['mode'] == 'local' and here.studio.config.comfy_url is None and load_config(detect=False).comfy_url is None
+
+
+def test_leaving_a_bare_gpu_server_finds_the_local_install_again(laptop, fake_comfy, tmp_path, monkeypatch):
+    install = tmp_path / 'local' / 'ComfyUI'
+    monkeypatch.setattr(remote, 'detect_comfyui', lambda: install)
+    here = laptop()
+    switch(here.url, {'mode': 'remote', 'target': fake_comfy.url})
+    assert switch(here.url, {'mode': 'local'})[1]['mode'] == 'local'
+    assert here.studio.config.comfyui_dir == install and here.studio.config.models_dir == install / 'models' and here.studio.config.comfyui_python
+
+
+def test_settings_explain_failures_in_plain_words(laptop, gated):
+    here = laptop(runner=lambda command, **options: done(255, '', 'ssh: connect to host gpu-box port 22: No route to host'))
+    status, reply = switch(here.url, {'mode': 'remote', 'target': 'gpu-box'})
+    assert status == 400 and reply['error'] == 'Could not log in to gpu-box over SSH. Make sure it accepts your SSH key without a password prompt.'
+    here = laptop(runner=FakeShell(probe=probe_report(foundry3d_bin=None)))
+    assert switch(here.url, {'mode': 'remote', 'target': 'gpu-box'})[1]['error'] == 'foundry3d is not installed on gpu-box. Install it there, then connect again.'
+    assert switch(here.url, {'mode': 'remote', 'target': gated.url, 'code': 'AAAA-AAAA'})[1]['error'] == 'That pairing code is wrong or has expired. Get a fresh one on your GPU machine.'
+    assert load_config(detect=False).linked is None
+
+
+def test_settings_need_the_token_on_a_paired_studio(gated):
+    assert call(gated.url + '/api/settings/gpu')[0] == 401
+    assert call(gated.url + '/api/settings/gpu', {'mode': 'local'})[0] == 401
+    info = settings_of(gated.url, {'Authorization': f'Bearer {TOKEN}'})
+    assert set(info) == SETTINGS_KEYS and 'never-shown' not in json.dumps(info)
+
+
+def test_closing_the_studio_closes_the_managed_tunnel(laptop):
+    here = laptop()
+    tunnel = Tunnel(['ssh'])
+    here.bridge.swap('ssh', ('http://127.0.0.1:9', None), 'gpu-box', 7860, tunnel)
+    assert settings_of(here.url)['ready'] is False
+    status, _, body = call(here.url + '/api/assets')
+    assert status == 502 and 'gpu-box did not answer' in json.loads(body)['error']
+    here.bridge.close()
+    assert tunnel.stopped
 
 
 def home_config() -> Path:

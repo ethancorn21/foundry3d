@@ -243,6 +243,9 @@ Everything is found through flags, environment variables or a `foundry3d.toml`; 
 | Cache (pictures, raw meshes) | `--cache-dir` | `FOUNDRY3D_CACHE_DIR` |
 | Wrapper for a remote run | `--remote-cmd` | `FOUNDRY3D_REMOTE_CMD` |
 | GPU index, or `auto` | `--gpu` | `FOUNDRY3D_GPU` |
+| Seconds the studio keeps ComfyUI warm between jobs (`0` stops it after every job) | | `FOUNDRY3D_COMFY_IDLE` |
+
+The web studio keeps the ComfyUI it started warm for `comfy_idle` seconds (default 600) so the next job skips model loading. It stops ComfyUI sooner when another program on the same GPU needs the memory (less than 4 GB free and a process that is not ComfyUI's), and always when the studio exits. One-shot `foundry3d generate` runs stop ComfyUI as soon as the mesh is made. `--views thumb` renders one small quarter view instead of seven and skips the contact sheet; `--views none` (or `--no-views`) renders nothing.
 
 Order of precedence: flag, then environment, then `./foundry3d.toml` or `~/.foundry3d/foundry3d.toml`, then auto-detection (`~/ComfyUI`, `blender` on your `PATH`, and a few common locations). Defaults for caches and assets live under `~/.foundry3d/`.
 
@@ -275,6 +278,13 @@ foundry3d serve                                          # local proxy: http://1
 ```
 
 A paired studio refuses every request without the token that pairing hands out. The token is kept in `~/.foundry3d/foundry3d.toml` with mode 0600. `foundry3d link --status` shows the current link. `foundry3d unlink` forgets it, and `--local` runs one command on this machine anyway.
+
+You can also do all of this from the browser without the CLI. Start `foundry3d serve` and click the gear at the top right of the studio:
+
+- **This machine** lists the local GPUs. Pick one or leave it on Auto, which uses the card with the most free memory.
+- **Remote** takes one address. `gpu-box` or `user@192.168.1.50` links that SSH host just as `foundry3d link gpu-box` does: the studio there is started if needed and a private tunnel is opened. `http://192.168.1.50:7860` with the pairing code from `foundry3d serve --pair` pairs with that studio. A bare ComfyUI address such as `http://gpu-box:8188` is detected and used as `comfy_url`.
+
+The switch happens live, without a restart. It is saved to the same `~/.foundry3d/foundry3d.toml` that `link` and `unlink` write, so the CLI and the browser always agree. A dot on the gear means the chosen GPU is not ready yet.
 
 Two lower-level ways to use a GPU that is not in the machine you are sitting at:
 

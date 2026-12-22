@@ -5,6 +5,8 @@ const CLAY = 0x978d81;
 const VOXEL_TINT = 0x4b78d6;
 const VOXEL_GLOW = 0x1d3a7a;
 const VOXEL_COVER = 0.82;
+const BREATH_SPEED = 2.4;
+const BREATH_DEPTH = 0.55;
 const CARD_LIFT = 0.04;
 const CARD_ZOOM = 1.7;
 const SWEEP_KINDS = new Set(['clay', 'painted', 'final']);
@@ -319,6 +321,24 @@ export class Materializer {
     this.retire(previous);
     if (previous === this.card) this.card = null;
     this.layer = cubes;
+    this.breathe(cubes, material, session);
+  }
+
+  breathe(cubes, material, session) {
+    if (this.quick < 1) return;
+    const rest = material.emissiveIntensity;
+    let spent = 0;
+    const tick = (delta) => {
+      if (session !== this.session || this.layer !== cubes) {
+        material.emissiveIntensity = rest;
+        this.viewer.tickers.delete(tick);
+        return;
+      }
+      spent += delta;
+      const wave = 0.5 - 0.5 * Math.cos(spent * BREATH_SPEED);
+      material.emissiveIntensity = rest + BREATH_DEPTH * wave;
+    };
+    this.viewer.tickers.add(tick);
   }
 
   async sweep(incoming, session, seconds) {
