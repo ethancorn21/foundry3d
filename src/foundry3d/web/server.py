@@ -22,7 +22,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .. import materials
+from .. import materials, touchup
 from ..comfy import ComfySession
 from ..config import HOME_DIR, Config
 from ..errors import FoundryError
@@ -42,6 +42,7 @@ HEARTBEAT = 15.0
 FINISHED = ('done', 'failed', 'cancelled')
 JOB_ACTIONS = ('approve', 'retry', 'cancel')
 JOB_ROUTE = re.compile(rf"^/api/jobs/([A-Za-z0-9]+)/({'|'.join(JOB_ACTIONS)})$")
+TOUCHUP_ROUTE = re.compile(r'^/api/assets/([A-Za-z0-9][A-Za-z0-9._-]*)/touchup$')
 TRUE_WORDS = ('1', 'true', 'yes', 'on')
 WEB_OPTIONS = tuple(name for name in OPTION_NAMES if name not in ('prompt', 'image', 'out_dir', 'strict'))
 SAFE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
@@ -98,7 +99,7 @@ def asset_summary(asset: AssetResult) -> dict:
         'problems': qa.get('problems', []), 'warnings': qa.get('warnings', []), 'vram': (qa.get('inspection') or {}).get('vramEstimateMB'), 'fileBytes': (qa.get('inspection') or {}).get('fileBytes'),
         'glb': link(asset.glb_path), 'sheet': link(asset.preview_sheet), 'reference': link(asset.reference_image),
         'views': {view: link(path) for view, path in asset.views.items()}, 'textures': {kind: link(path) for kind, path in asset.textures.items()},
-        'timings': asset.timings, 'settings': asset.settings, 'build': build_steps(asset),
+        'timings': asset.timings, 'settings': asset.settings, 'build': build_steps(asset), 'revision': asset.revision,
     }
 
 
@@ -273,7 +274,8 @@ class Studio:
     def retry(self, ident: str) -> dict:
         def again(job):
             job['request']['seed'] = int(job['request'].get('seed', 42)) + 1
-            job['stages'][0].update(status='pending', progress=None, seconds=None)
+            redo = next(stage for stage in job['stages'] if stage['key'] == 'synthesize') if job.get('kind') == 'touchup' else job['stages'][0]
+            redo.update(status='pending', progress=None, seconds=None)
             job['status'] = 'queued'
             return True
         return self.transition(ident, ('awaiting_approval',), again)
@@ -284,7 +286,119 @@ class Studio:
             return False
         found = self.transition(ident, ('awaiting_approval', 'queued'), cancelled)
         self.reference_path(found).unlink(missing_ok=True)
+        self.discard_touchup(self.jobs[ident])
         return found
+
+    def touchup(self, name: str, body: dict) -> dict:
+        found = self.asset(name)
+        if not found:
+            raise LookupError('no such asset')
+        camera = touchup.camera_state(body.get('camera'))
+        png = touchup.mask_png(body.get('mask'))
+        touchup.checked_mask(png, camera)
+        wish = body.get('prompt')
+        if wish is not None and not isinstance(wish, str):
+            raise ValueError('the change must be described in words')
+        wish = (wish or '').strip()
+        if len(wish) > touchup.PROMPT_LIMIT:
+            raise ValueError(f'describe the change in at most {touchup.PROMPT_LIMIT} characters')
+        seed = int(body.get('seed', 42))
+        ident = uuid.uuid4().hex[:12]
+        scratch = Path(self.config.cache_dir) / 'touchups' / ident
+        scratch.mkdir(parents=True, exist_ok=True)
+        (scratch / touchup.FILES['mask']).write_bytes(png)
+        job = {
+            'id': ident, 'kind': 'touchup', 'asset_name': found['name'], 'status': 'queued', 'created': time.time(), 'label': wish or 'Touch up',
+            'stages': touchup.stage_rows(), 'log': [], 'error': None, 'asset': None, 'previews': [], 'version': 0, 'approve_image': True, 'approved': False, 'reviews': 0,
+            'touchup_preview': None, 'touchup_before': None,
+            'request': {'camera': camera, 'prompt': wish, 'seed': seed, 'scratch': str(scratch), 'captured': False},
+        }
+        with self.lock:
+            self.jobs[ident] = job
+            self.order.append(ident)
+        self.pending.put(ident)
+        return self.public(job)
+
+    def discard_touchup(self, job: dict):
+        if job.get('kind') == 'touchup':
+            shutil.rmtree(job['request']['scratch'], ignore_errors=True)
+
+    def touchup_before(self, ident: str) -> Path | None:
+        job = self.jobs.get(ident)
+        if not job or job.get('kind') != 'touchup' or job['status'] != 'awaiting_approval':
+            return None
+        path = Path(job['request']['scratch']) / touchup.FILES['before']
+        return path if path.is_file() else None
+
+    def staged(self, job: dict, key: str, status: str, seconds: float | None = None):
+        with self.lock:
+            for stage in job['stages']:
+                if stage['key'] == key:
+                    stage['status'], stage['progress'] = status, None
+                    if seconds is not None:
+                        stage['seconds'] = round(seconds, 2)
+            self.changed(job)
+
+    def logger(self, job: dict):
+        def on_log(text):
+            with self.lock:
+                job['log'] = (job['log'] + [text])[-LOG_LINES:]
+                self.changed(job)
+        return on_log
+
+    def failed(self, job: dict, problem: Exception):
+        print(f'foundry3d: job {job["id"]} failed: {problem}', file=sys.stderr, flush=True)
+        self.reference_path(job).unlink(missing_ok=True)
+        self.discard_touchup(job)
+        with self.lock:
+            job['status'], job['error'] = 'failed', str(problem) if isinstance(problem, (FoundryError, ValueError, TypeError)) else f'{type(problem).__name__}: {problem}'
+            for stage in job['stages']:
+                if stage['status'] == 'running':
+                    stage['status'] = 'failed'
+            job['finished'] = time.time()
+            self.changed(job)
+
+    def hold_touchup(self, job: dict, picture: Path):
+        target = self.reference_path(job)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(picture, target)
+        with self.lock:
+            job['reviews'] += 1
+            job['touchup_preview'] = f"/api/jobs/{job['id']}/reference?v={job['reviews']}"
+            job['touchup_before'] = f"/api/jobs/{job['id']}/before?v={job['reviews']}"
+            job['status'] = 'awaiting_approval'
+            self.changed(job)
+
+    def timed(self, job: dict, key: str, work):
+        self.staged(job, key, 'running')
+        started = time.time()
+        made = work()
+        self.staged(job, key, 'done', time.time() - started)
+        return made
+
+    def run_touchup(self, job: dict):
+        request, log = job['request'], self.logger(job)
+        folder, scratch = self.library / job['asset_name'], Path(request['scratch'])
+        try:
+            session = self.shared_session()
+            if job['approved']:
+                with session.finishing():
+                    result = self.timed(job, 'apply', lambda: touchup.apply_touchup(self.config, folder, scratch, scratch / touchup.FILES['sharp'], on_log=log))
+                summary = asset_summary(result)
+                self.reference_path(job).unlink(missing_ok=True)
+                self.discard_touchup(job)
+                with self.lock:
+                    job['status'], job['asset'], job['finished'] = 'done', summary, time.time()
+                    self.changed(job)
+                return
+            if not request['captured']:
+                with session.finishing():
+                    self.timed(job, 'capture', lambda: touchup.capture_touchup(self.config, folder, request['camera'], (scratch / touchup.FILES['mask']).read_bytes(), scratch, on_log=log))
+                request['captured'] = True
+            self.timed(job, 'synthesize', lambda: touchup.synthesize_touchup(session, scratch, request['prompt'], touchup.asset_subject(folder), seed=int(request['seed']), on_log=log))
+            self.hold_touchup(job, scratch / touchup.FILES['preview'])
+        except Exception as problem:
+            self.failed(job, problem)
 
     def pending_reference(self, ident: str) -> Path | None:
         job = self.jobs.get(ident)
@@ -294,6 +408,9 @@ class Studio:
         return path if path.is_file() else None
 
     def run(self, job: dict):
+        if job.get('kind') == 'touchup':
+            return self.run_touchup(job)
+
         def on_event(event):
             with self.lock:
                 if event['status'] == 'preview':
@@ -308,11 +425,7 @@ class Studio:
                         stage['seconds'] = event['seconds']
                 self.changed(job)
 
-        def on_log(text):
-            with self.lock:
-                job['log'] = (job['log'] + [text])[-LOG_LINES:]
-                self.changed(job)
-
+        on_log = self.logger(job)
         foundry = None
         try:
             foundry = self.foundry_factory(on_log)
@@ -326,15 +439,7 @@ class Studio:
                 job['status'], job['asset'], job['finished'] = 'done', summary, time.time()
                 self.changed(job)
         except Exception as problem:
-            print(f'foundry3d: job {job["id"]} failed: {problem}', file=sys.stderr, flush=True)
-            self.reference_path(job).unlink(missing_ok=True)
-            with self.lock:
-                job['status'], job['error'] = 'failed', str(problem) if isinstance(problem, (FoundryError, ValueError, TypeError)) else f'{type(problem).__name__}: {problem}'
-                for stage in job['stages']:
-                    if stage['status'] == 'running':
-                        stage['status'] = 'failed'
-                job['finished'] = time.time()
-                self.changed(job)
+            self.failed(job, problem)
         finally:
             if foundry:
                 foundry.close()
@@ -596,6 +701,14 @@ def make_handler(studio: Studio, gate: PairingGate | None = None, bridge: Remote
             except Conflict as problem:
                 return self.send_json({'error': str(problem)}, 409)
 
+        def touch_up(self, name: str):
+            try:
+                return self.send_json(studio.touchup(name, self.read_body()), 202)
+            except LookupError as problem:
+                return self.send_json({'error': str(problem)}, 404)
+            except (ValueError, TypeError) as problem:
+                return self.send_json({'error': str(problem)}, 400)
+
         def settings(self):
             if self.command == 'GET' or self.command == 'HEAD':
                 return self.send_json(bridge.status())
@@ -635,6 +748,9 @@ def make_handler(studio: Studio, gate: PairingGate | None = None, bridge: Remote
                 return self.send_json({'jobs': studio.recent_jobs()})
             if route.startswith('/api/jobs/') and route.endswith('/events'):
                 return self.send_events(route[len('/api/jobs/'):-len('/events')])
+            if route.startswith('/api/jobs/') and route.endswith('/before'):
+                found = studio.touchup_before(route[len('/api/jobs/'):-len('/before')])
+                return self.send_file(found, found.parent) if found else self.send_json({'error': 'no view is waiting for this job'}, 404)
             if route.startswith('/api/jobs/') and route.endswith('/reference'):
                 found = studio.pending_reference(route[len('/api/jobs/'):-len('/reference')])
                 return self.send_file(found, found.parent) if found else self.send_json({'error': 'no picture is waiting for this job'}, 404)
@@ -661,6 +777,9 @@ def make_handler(studio: Studio, gate: PairingGate | None = None, bridge: Remote
             action = job_action(route)
             if action:
                 return self.act(*action)
+            touching = TOUCHUP_ROUTE.match(route)
+            if touching:
+                return self.touch_up(touching.group(1))
             if route != '/api/jobs':
                 return self.send_json({'error': 'not found'}, 404)
             try:

@@ -168,10 +168,10 @@ def test_a_watertight_mesh_with_a_few_folds_is_accepted_at_once():
     assert manifold.WATERTIGHT_TRIES == 2
 
 
-def test_cage_smoothing_no_longer_melts_small_reliefs():
+def test_cage_smoothing_flattens_voxel_stair_steps():
     graph = image_to_3d_graph('a.png', 'b.png', 'p')
-    assert graph['solid']['inputs']['smooth_iters'] == CAGE_SMOOTHING == 4
-    assert RECIPE >= 2
+    assert graph['solid']['inputs']['smooth_iters'] == CAGE_SMOOTHING == 12
+    assert RECIPE >= 3
 
 
 def test_raw_mesh_cache_key_moves_with_the_recipe(tmp_path, monkeypatch):

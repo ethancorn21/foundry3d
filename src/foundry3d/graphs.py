@@ -67,7 +67,7 @@ SPANNED_STAGES = frozenset(NODE_STAGES[node] for node in NODE_SPANS)
 PREVIEW_TAPS = {'save_points': 'points', 'save_voxels': 'voxels', 'save_clay': 'clay', 'save_painted': 'painted'}
 PREVIEW_CLASSES = ('MoGePointMapToMesh', 'Foundry3DSaveVoxels', 'PaintMesh')
 POINT_STRIDE = 6
-CAGE_SMOOTHING = 4
+CAGE_SMOOTHING = 12
 CLAY_FACES = 15000
 PAINTED_FACES = 60000
 

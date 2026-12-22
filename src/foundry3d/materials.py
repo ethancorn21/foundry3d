@@ -13,6 +13,8 @@ class Material:
     roughness: float | None = None
     roughness_mix: float = 0.0
     metallic: float | None = None
+    transmission: float = 0.0
+    ior: float = 1.45
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -28,6 +30,7 @@ MATERIALS = {
         Material('aged-wood', 'Aged Wood', 'Recasts the object as dark seasoned oak; native shading reads as grain.', (0.42, 0.28, 0.17), 0.7, 0.68, 0.6, 0.0),
         Material('iron', 'Iron', 'Recasts the object as dark forged iron.', (0.3, 0.3, 0.31), 0.85, 0.55, 0.65, 0.95),
         Material('gold', 'Gold', 'Recasts the object as polished gold.', (0.95, 0.72, 0.32), 0.9, 0.24, 0.8, 1.0),
+        Material('glass', 'Glass', 'Recasts the object as clear glass.', (0.93, 0.97, 0.99), 0.55, 0.06, 0.9, 0.0, transmission=0.92, ior=1.5),
     )
 }
 ALIASES = {'wood': 'aged-wood', 'native-pbr': 'native', 'stone': 'limestone'}

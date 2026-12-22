@@ -123,7 +123,7 @@ def scene_spec(settings: FinishSettings, raw: Path, name: str, out: Path, source
         'plinth_colour': parse_colour(settings.plinth_color), 'base': settings.base, 'level': settings.level, 'align': settings.align,
         'yaw': settings.yaw, 'size': settings.size, 'protect': settings.protect, 'protect_strength': settings.protect_strength if settings.protect != 'none' else 0.0,
         'focus': settings.focus, 'zoom': settings.zoom, 'texture': settings.texture, 'ao_strength': settings.ao_strength, 'strict': settings.strict,
-        'look': {'tint': material.tint, 'tint_strength': material.tint_strength, 'roughness': material.roughness, 'roughness_mix': material.roughness_mix, 'metallic': material.metallic, 'roughness_scale': settings.roughness_scale, 'metallic_scale': settings.metallic_scale},
+        'look': {'tint': material.tint, 'tint_strength': material.tint_strength, 'roughness': material.roughness, 'roughness_mix': material.roughness_mix, 'metallic': material.metallic, 'transmission': material.transmission, 'ior': material.ior, 'roughness_scale': settings.roughness_scale, 'metallic_scale': settings.metallic_scale},
     }
 
 

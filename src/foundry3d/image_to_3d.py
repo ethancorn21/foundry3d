@@ -23,7 +23,7 @@ CLEAR_SHARE = 0.02
 SMALLEST_PART = 0.002
 SMALLEST_HOLE = 0.0004
 EMPTY = 0.003
-RECIPE = 2
+RECIPE = 3
 
 
 @dataclass(frozen=True)

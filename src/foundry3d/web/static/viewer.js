@@ -6,6 +6,8 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 const LIGHT = { environment: 1.0, key: 2.2, keyAt: [3, 5, 4], fill: 0.5, exposure: 1.0 };
 const GRID = { lines: 40, centre: 0x323742, cells: 0x1e222a, opacity: 0.26 };
 const LIFT = 0.14;
+const ORBIT = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+const BRUSHING = { LEFT: THREE.MOUSE.PAN, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.ROTATE };
 
 export class Viewer {
   constructor(canvas) {
@@ -60,6 +62,29 @@ export class Viewer {
 
   spin() { this.controls.autoRotate = true; }
 
+  getCameraState() {
+    const inverse = new THREE.Matrix4();
+    if (this.model) {
+      this.model.updateMatrixWorld(true);
+      inverse.copy(this.model.matrixWorld).invert();
+    }
+    return {
+      position: this.camera.position.clone().applyMatrix4(inverse).toArray(),
+      target: this.controls.target.clone().applyMatrix4(inverse).toArray(),
+      up: this.camera.up.clone().transformDirection(inverse).toArray(),
+      fov: this.camera.fov,
+      aspect: this.camera.aspect,
+    };
+  }
+
+  setOrbitEnabled(on) { this.controls.enabled = on; }
+
+  setBrushing(on) {
+    if (on) this.controls.autoRotate = false;
+    this.controls.enableDamping = !on;
+    this.controls.mouseButtons = { ...(on ? BRUSHING : ORBIT) };
+  }
+
   clear() {
     if (!this.model) return;
     this.scene.remove(this.model);
@@ -112,7 +137,7 @@ export class Viewer {
     this.ground((this.reach || 1) * factor);
   }
 
-  adopt(model, frame = false) {
+  adopt(model, frame = false, spin = true) {
     this.clear();
     this.model = model;
     this.scene.add(model);
@@ -121,7 +146,7 @@ export class Viewer {
     const reach = Math.max(size.length() / 2, 1e-4);
     if (frame) this.frameOn(bounds.getCenter(new THREE.Vector3()), reach);
     else this.ground(reach);
-    this.spin();
+    if (spin) this.spin();
     let triangles = 0;
     model.traverse((node) => {
       if (node.isMesh) triangles += (node.geometry.index ? node.geometry.index.count : node.geometry.attributes.position.count) / 3;
@@ -130,13 +155,13 @@ export class Viewer {
     return { triangles, size: size.toArray(), min: bounds.min.toArray(), max: bounds.max.toArray() };
   }
 
-  async load(url) {
+  async load(url, frame = true) {
     this.ready = false;
     this.failure = null;
-    this.spin();
+    if (frame) this.spin();
     try {
       const gltf = await this.loader.loadAsync(url);
-      return this.adopt(gltf.scene, true);
+      return this.adopt(gltf.scene, frame, frame);
     } catch (problem) {
       this.failure = String(problem?.message || problem);
       throw problem;

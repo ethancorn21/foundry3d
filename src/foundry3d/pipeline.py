@@ -91,6 +91,7 @@ class AssetResult:
     cached: bool = False
     created: float = field(default_factory=time.time)
     build: list = field(default_factory=list)
+    revision: float = 0.0
 
     @property
     def passed(self) -> bool:
@@ -125,6 +126,7 @@ class AssetResult:
             timings=saved.get('timings', {}), reference_image=local(saved.get('reference')), prompt=saved.get('prompt'), settings=saved.get('settings', {}),
             request_key=saved.get('request_key', ''), cached=True, created=saved.get('created', 0.0),
             build=[{**{k: v for k, v in step.items() if k != 'file'}, 'path': here / step['file']} for step in saved.get('build', []) if step.get('kind') in BUILD_KINDS and (here / str(step.get('file'))).is_file()],
+            revision=float(saved.get('revision') or 0.0),
         )
 
     def write_manifest(self):

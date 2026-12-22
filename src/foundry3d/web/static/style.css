@@ -60,6 +60,90 @@ button { cursor: pointer; }
 
 #canvas:active { cursor: grabbing; }
 
+#mask-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+.app.painting #canvas, .app.painting #canvas:active { cursor: none; }
+
+.brush-ring {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: 2;
+  border-radius: 50%;
+  border: 1.5px solid rgba(255, 255, 255, 0.92);
+  box-shadow: 0 0 0 1px rgba(7, 17, 31, 0.55), inset 0 0 0 1px rgba(7, 17, 31, 0.35), 0 0 12px rgba(107, 158, 255, 0.35);
+  pointer-events: none;
+  will-change: transform;
+}
+
+.touchup-preview {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  z-index: 15;
+  width: min(440px, calc(100vw - 40px), calc(100dvh - 280px));
+  aspect-ratio: 1;
+  margin: 0;
+  padding: 8px;
+  border-radius: var(--radius);
+  border: 1px solid rgba(107, 158, 255, 0.32);
+  background: var(--glass-strong);
+  -webkit-backdrop-filter: var(--blur);
+  backdrop-filter: var(--blur);
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.5), 0 0 0 4px rgba(107, 158, 255, 0.08);
+  transform: translate(-50%, -60%);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  animation: card-in 0.24s var(--ease);
+}
+
+.touchup-preview img {
+  position: absolute;
+  inset: 8px;
+  width: calc(100% - 16px);
+  height: calc(100% - 16px);
+  object-fit: cover;
+  border-radius: 15px;
+  background: #c8c8c8;
+  pointer-events: none;
+}
+
+#touchup-before { opacity: 0; transition: opacity 0.14s var(--ease); }
+
+.touchup-preview.comparing #touchup-before { opacity: 1; }
+
+.touchup-preview figcaption {
+  position: absolute;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: rgba(10, 11, 14, 0.62);
+  -webkit-backdrop-filter: var(--blur);
+  backdrop-filter: var(--blur);
+  color: var(--ink);
+  font-size: 12.5px;
+  white-space: nowrap;
+  pointer-events: none;
+  transition: opacity 0.14s var(--ease);
+}
+
+.touchup-preview.comparing figcaption { opacity: 0; }
+
+@keyframes card-in {
+  from { opacity: 0; transform: translate(-50%, -57%) scale(0.98); }
+}
+
 .brand {
   position: absolute;
   top: var(--edge);
@@ -134,6 +218,12 @@ button { cursor: pointer; }
 .icon-pill:active { transform: translateY(1px); }
 
 .icon-pill[aria-expanded="true"] { color: var(--accent); border-color: rgba(107, 158, 255, 0.4); }
+
+.brush-toggle:hover svg { transform: rotate(-12deg); }
+
+.brush-toggle.on { color: var(--accent); border-color: rgba(107, 158, 255, 0.5); background: rgba(107, 158, 255, 0.16); box-shadow: 0 0 0 3px rgba(107, 158, 255, 0.12); }
+
+.brush-toggle:disabled { opacity: 0.45; cursor: default; pointer-events: none; }
 
 .need {
   position: absolute;
@@ -747,6 +837,56 @@ button { cursor: pointer; }
 
 .busy .pill-toggle { pointer-events: none; opacity: 0.55; }
 
+.brushing .icon, .brushing .chip, .brushing .controls { display: none !important; }
+
+.brush-tools {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sizes {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 36px;
+  padding: 0 3px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.size {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  transition: background 0.18s var(--ease), color 0.18s var(--ease);
+}
+
+.size i { display: block; border-radius: 50%; background: currentColor; }
+
+.size[data-size="s"] i { width: 5px; height: 5px; }
+.size[data-size="m"] i { width: 9px; height: 9px; }
+.size[data-size="l"] i { width: 14px; height: 14px; }
+
+.size:hover { color: var(--ink); background: rgba(255, 255, 255, 0.06); }
+
+.size[aria-pressed="true"] { color: var(--accent); background: rgba(107, 158, 255, 0.14); }
+
+.brush-tools .ghost { height: 36px; }
+
+#brush-cancel { margin-left: auto; }
+
+.busy .brush-tools { pointer-events: none; opacity: 0.55; }
+
 .level {
   display: inline-flex;
   align-items: flex-end;
@@ -893,6 +1033,10 @@ button { cursor: pointer; }
   .controls { gap: 6px; }
 
   .go { min-width: 0; padding: 0 14px; }
+
+  .brush-tools { gap: 6px; }
+
+  .brush-tools .ghost { padding: 0 11px; }
 
   .modal { padding: 14px; }
 

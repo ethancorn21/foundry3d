@@ -12,8 +12,10 @@
 </script>
 </head>
 <body>
-<div class="app">
+<div class="app" id="app">
   <canvas id="canvas"></canvas>
+  <canvas id="mask-canvas" hidden></canvas>
+  <div class="brush-ring" id="brush-ring" hidden></div>
 
   <div class="brand">
     <svg viewBox="0 0 32 32" aria-hidden="true"><path d="M16 4l10 5.5v13L16 28 6 22.5v-13zM6 9.5l10 5.5 10-5.5M16 15v13" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
@@ -21,6 +23,9 @@
   </div>
 
   <div class="top-actions">
+    <button type="button" class="icon-pill brush-toggle" id="brush-toggle" aria-label="Touch up area" title="Touch up area" aria-pressed="false" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 4.5l5 5-7.4 7.4-5-5z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M7.1 11.9c-2.2.3-3.3 1.9-3.4 4.1-.1 1.6-.6 2.6-1.2 3.5 2.4.3 5.6-.2 7.1-1.8 1-1 1.2-2.2.5-3.3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"/></svg>
+    </button>
     <a class="download" id="download" hidden>
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
       <span>Download</span>
@@ -78,9 +83,15 @@
 
   <nav class="rail" id="history" aria-label="Creations" hidden></nav>
 
+  <figure class="touchup-preview" id="touchup-preview" tabindex="0" aria-label="Hold to compare with the original" hidden>
+    <img id="touchup-after" alt="" draggable="false">
+    <img id="touchup-before" alt="" draggable="false">
+    <figcaption>Hold to compare</figcaption>
+  </figure>
+
   <form class="composer" id="create" autocomplete="off">
     <div class="approval" id="approval" role="group" aria-label="Review the picture" hidden>
-      <span class="approval-text">Happy with this picture?</span>
+      <span class="approval-text" id="approval-text">Happy with this picture?</span>
       <button type="button" class="ghost" id="approval-cancel">Cancel</button>
       <button type="button" class="ghost" id="approval-retry">Regenerate</button>
       <button type="button" class="go" id="approval-continue">Continue</button>
@@ -116,6 +127,15 @@
         <span class="level" id="quality-level" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
         <span id="quality-label">Standard</span>
       </button>
+      </div>
+      <div class="brush-tools" id="brush-tools" hidden>
+        <div class="sizes" role="group" aria-label="Brush size">
+          <button type="button" class="size" data-size="s" aria-label="Small brush" title="Small brush" aria-pressed="false"><i></i></button>
+          <button type="button" class="size" data-size="m" aria-label="Medium brush" title="Medium brush" aria-pressed="true"><i></i></button>
+          <button type="button" class="size" data-size="l" aria-label="Large brush" title="Large brush" aria-pressed="false"><i></i></button>
+        </div>
+        <button type="button" class="ghost" id="brush-clear">Clear</button>
+        <button type="button" class="ghost" id="brush-cancel">Cancel</button>
       </div>
       <button type="submit" class="go" id="go">Create</button>
     </div>

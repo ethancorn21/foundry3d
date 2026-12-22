@@ -894,6 +894,16 @@ def gpu_bake(scene):
     return 'CPU'
 
 
+def clear_through(shader, look):
+    weight = float(look.get('transmission') or 0.0)
+    if weight <= 0:
+        return
+    socket = shader.inputs.get('Transmission Weight') or shader.inputs.get('Transmission')
+    if socket is not None:
+        socket.default_value = weight
+    shader.inputs['IOR'].default_value = float(look.get('ior') or 1.5)
+
+
 def bake(figure, slab, low, maps, spec, folder, name):
     scene = bpy.context.scene
     texture, look = spec['texture'], spec['look']
@@ -969,6 +979,7 @@ def bake(figure, slab, low, maps, spec, folder, name):
     bump = tree.nodes.new('ShaderNodeNormalMap')
     tree.links.new(nodes['normal'].outputs['Color'], bump.inputs['Color'])
     tree.links.new(bump.outputs['Normal'], shader.inputs['Normal'])
+    clear_through(shader, look)
     return files, native
 
 

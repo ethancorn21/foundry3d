@@ -52,6 +52,6 @@ const state = await page.evaluate(async () => {
 await page.screenshot({ path: shot });
 await browser.close();
 
-const failed = problems.length > 0 || state.scriptErrors.length > 0 || state.viewer !== 'ready' || state.drawnPixelShare < 0.05 || !state.canvas || !state.material || state.history < 1 || !state.download || menuOptions !== 8 || !swatch;
+const failed = problems.length > 0 || state.scriptErrors.length > 0 || state.viewer !== 'ready' || state.drawnPixelShare < 0.05 || !state.canvas || !state.material || state.history < 1 || !state.download || menuOptions !== 9 || !swatch;
 console.log(JSON.stringify({ ok: !failed, url, screenshot: shot, problems, menuOptions, swatch, ...state }, null, 1));
 process.exit(failed ? 1 : 0);

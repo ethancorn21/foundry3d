@@ -110,7 +110,7 @@ def test_local_doctor_finds_checkpoints_and_missing_nodes(tmp_path):
 
 
 def test_material_presets_and_aliases():
-    assert {'native', 'bronze', 'marble', 'terracotta', 'limestone', 'aged-wood', 'iron', 'gold'} == set(MATERIALS)
+    assert {'native', 'bronze', 'marble', 'terracotta', 'limestone', 'aged-wood', 'iron', 'gold', 'glass'} == set(MATERIALS)
     assert resolve_material('Wood').name == 'aged-wood' and resolve_material('Native PBR').name == 'native'
     assert MATERIALS['native'].tint is None and MATERIALS['native'].metallic is None and MATERIALS['native'].tint_strength == 0
     assert MATERIALS['bronze'].metallic > 0.5 and MATERIALS['marble'].metallic == 0.0

@@ -40,9 +40,22 @@ const PRESETS = [
   { name: 'iron', label: 'Iron', aliases: [], swatch: '#4d4d4f' },
   { name: 'limestone', label: 'Limestone', aliases: ['stone'], swatch: '#ccbd9e' },
   { name: 'gold', label: 'Gold', aliases: [], swatch: '#f2b852' },
+  { name: 'glass', label: 'Glass', aliases: ['crystal'], swatch: 'radial-gradient(circle at 35% 30%, #ffffff 0%, #c8e0ff 55%, #7b9bc4 100%)' },
 ];
+const BRUSHES = [
+  { name: 's', radius: 8 },
+  { name: 'm', radius: 18 },
+  { name: 'l', radius: 36 },
+];
+const STROKE = 'rgba(107, 158, 255, 0.48)';
+const WORDS = {
+  create: { placeholder: 'Describe an object…', go: 'Create', going: 'Creating…' },
+  brush: { placeholder: 'Describe the change (optional)…', go: 'Touch up', going: 'Touching up…' },
+  review: { create: ['Happy with this picture?', 'Continue'], touchup: ['Apply this change?', 'Apply'] },
+};
 const SAY = {
   failed: "Couldn't generate that. Try again.",
+  touchup: "Couldn't touch that up. Paint over the object and try again.",
   start: "Couldn't start that. Try again.",
   offline: "Couldn't reach foundry3d. Check that it's running.",
   file: 'Use a PNG, JPEG, or WebP image.',
@@ -58,6 +71,8 @@ const GPU_SAY = { ready: 'Ready', local: 'Not ready', remote: 'Offline' };
 const state = { upload: null, job: null, current: null, assets: [], asset: null, fed: 0, watching: false, building: false, progress: 0, timer: null, source: null, options: [], highlight: -1, mode: MODES[0], quality: QUALITIES[1], acting: false };
 const status = { viewer: 'idle', asset: null, triangles: null, errors: [], warnings: [], build: 'idle', stage: null, stages: [], alert: null, gpu: null };
 const gpu = { info: null, pane: 'local', busy: false, chosen: false, opener: null };
+const brush = { on: false, painting: false, painted: false, active: false, size: BRUSHES[1], last: null, pointer: null, draft: '', kind: null, waiting: null, mask: document.createElement('canvas') };
+status.brush = { on: false, painted: false };
 window.foundry3d = status;
 window.addEventListener('error', (event) => status.errors.push(String(event.message)));
 window.addEventListener('unhandledrejection', (event) => status.errors.push(String(event.reason?.message || event.reason)));
@@ -296,10 +311,15 @@ function clearImage() {
   $('prompt').focus();
 }
 
+function words() {
+  return brush.on || brush.active ? WORDS.brush : WORDS.create;
+}
+
 function busy(on) {
-  $('go').disabled = on;
-  $('go').textContent = on ? 'Creating…' : 'Create';
+  $('go').disabled = on || (brush.on && !brush.painted);
+  $('go').textContent = on ? words().going : words().go;
   $('create').classList.toggle('busy', on);
+  $('brush-toggle').disabled = on;
   if (!on) review(null);
 }
 
@@ -327,8 +347,27 @@ function progress(job) {
   bar.firstElementChild.style.width = `${(state.progress * 100).toFixed(1)}%`;
 }
 
+function showPreview(job) {
+  const card = $('touchup-preview');
+  card.hidden = !job;
+  card.classList.remove('comparing');
+  if (!job) return;
+  for (const [ident, url] of [['touchup-after', job.touchup_preview], ['touchup-before', job.touchup_before]]) {
+    if (url && $(ident).dataset.url !== url) {
+      $(ident).dataset.url = url;
+      $(ident).src = url;
+    }
+  }
+}
+
 function review(job) {
   const pausing = Boolean(job) && job.status === 'awaiting_approval';
+  const touching = (job?.kind || brush.kind) === 'touchup';
+  const [question, yes] = touching ? WORDS.review.touchup : WORDS.review.create;
+  $('approval-text').textContent = question;
+  $('approval-continue').textContent = yes;
+  if (pausing && touching && job.touchup_preview) brush.waiting = job;
+  showPreview(pausing && touching ? brush.waiting : null);
   $('approval').hidden = !pausing;
   $('create').classList.toggle('reviewing', pausing);
   for (const ident of ['approval-continue', 'approval-retry', 'approval-cancel']) $(ident).disabled = state.acting;
@@ -401,7 +440,7 @@ function running(job) {
 }
 
 function feed(job) {
-  if (!materializer || !state.watching) return;
+  if (!materializer || !state.watching || job.kind === 'touchup') return;
   if (!state.building && (job.status === 'queued' || job.previews.length || running(job))) {
     state.building = true;
     status.build = 'live';
@@ -418,6 +457,9 @@ function feed(job) {
 }
 
 function watch(job) {
+  brush.kind = job.kind || null;
+  brush.active = job.kind === 'touchup';
+  brush.waiting = null;
   state.job = job.id;
   state.fed = 0;
   state.progress = 0;
@@ -468,6 +510,7 @@ async function poll() {
 
 async function finish(job) {
   state.job = null;
+  if (job.kind === 'touchup') return finishTouchup(job);
   busy(false);
   const built = state.building;
   state.building = state.watching = false;
@@ -486,13 +529,38 @@ async function finish(job) {
   status.viewer = viewer ? 'empty' : status.viewer;
 }
 
+async function finishTouchup(job) {
+  brush.active = false;
+  brush.kind = null;
+  brush.waiting = null;
+  busy(false);
+  state.watching = state.building = false;
+  status.build = 'idle';
+  endProgress();
+  if (job.status === 'done' && job.asset) {
+    exitBrush();
+    await refreshHistory().catch(note);
+    return show(job.asset.name, null, true);
+  }
+  paintComposer();
+  if (job.status === 'failed') {
+    say(SAY.touchup, true);
+    $('alert-close').dataset.job = job.id;
+  }
+}
+
+function fresh(url, revision) {
+  if (!url || !revision) return url;
+  return `${url}${url.includes('?') ? '&' : '?'}v=${revision}`;
+}
+
 function settle(asset, measured) {
   status.viewer = 'ready';
   status.asset = asset.name;
   status.triangles = measured.triangles;
 }
 
-async function show(name, adopted = null) {
+async function show(name, adopted = null, keep = false) {
   let asset;
   try {
     asset = await api(`/api/assets/${encodeURIComponent(name)}`);
@@ -514,10 +582,12 @@ async function show(name, adopted = null) {
   $('download').setAttribute('download', `${asset.name}.glb`);
   $('download').hidden = false;
   if (!viewer) return;
+  $('brush-toggle').hidden = false;
   if (adopted) return settle(asset, adopted);
   status.viewer = 'loading';
+  if (brush.on && !keep) exitBrush();
   try {
-    settle(asset, await viewer.load(asset.glb));
+    settle(asset, await viewer.load(fresh(asset.glb, asset.revision), !keep));
   } catch (problem) {
     status.viewer = 'failed';
     note(problem);
@@ -532,7 +602,7 @@ async function refreshHistory() {
   $('history').replaceChildren(...assets.map((asset) => {
     const picture = asset.views?.quarter || asset.views?.front || asset.reference;
     const label = asset.prompt || humanize(asset.name);
-    const thumb = element('button', { type: 'button', className: 'thumb', title: label }, picture ? [element('img', { src: picture, alt: '', loading: 'lazy', draggable: false })] : []);
+    const thumb = element('button', { type: 'button', className: 'thumb', title: label }, picture ? [element('img', { src: fresh(picture, asset.revision), alt: '', loading: 'lazy', draggable: false })] : []);
     thumb.dataset.name = asset.name;
     thumb.setAttribute('aria-label', label);
     thumb.setAttribute('aria-current', String(asset.name === state.current));
@@ -544,6 +614,7 @@ async function refreshHistory() {
 async function submit(event) {
   event.preventDefault();
   closeMenu();
+  if (brush.on) return touchUp();
   if (state.job || $('go').disabled) return;
   const prompt = $('prompt').value.trim();
   if (!state.upload && !prompt) {
@@ -560,8 +631,8 @@ async function submit(event) {
   progress({ status: 'queued', stages: [] });
   const quality = state.quality.options;
   const body = state.upload
-    ? { prompt: null, image: state.upload, options: { material: chosenMaterial().material, ...quality } }
-    : { prompt, image: null, approve_image: state.mode.review, options: { ...chosenMaterial(), ...quality } };
+    ? { prompt: null, image: state.upload, options: { material: chosenMaterial().material, ...quality, views: 'thumb' } }
+    : { prompt, image: null, approve_image: state.mode.review, options: { ...chosenMaterial(), ...quality, views: 'thumb' } };
   try {
     watch(await api('/api/jobs', body));
   } catch (problem) {
@@ -570,6 +641,196 @@ async function submit(event) {
     $('progress-bar').hidden = true;
     say(problem.code === 0 ? SAY.offline : state.upload ? SAY.image : SAY.start);
   }
+}
+
+function maskContext(canvas) {
+  return canvas.getContext('2d', { willReadFrequently: false });
+}
+
+function sizeMask() {
+  const wide = Math.max(1, $('canvas').width);
+  const tall = Math.max(1, $('canvas').height);
+  for (const canvas of [$('mask-canvas'), brush.mask]) {
+    canvas.width = wide;
+    canvas.height = tall;
+  }
+  clearMask();
+}
+
+function clearMask() {
+  for (const canvas of [$('mask-canvas'), brush.mask]) maskContext(canvas).clearRect(0, 0, canvas.width, canvas.height);
+  brush.painted = false;
+  status.brush.painted = false;
+  if (brush.on && !state.job) $('go').disabled = true;
+}
+
+function showMask() {
+  const canvas = $('mask-canvas');
+  const pen = maskContext(canvas);
+  pen.globalCompositeOperation = 'copy';
+  pen.drawImage(brush.mask, 0, 0);
+  pen.globalCompositeOperation = 'source-in';
+  pen.fillStyle = STROKE;
+  pen.fillRect(0, 0, canvas.width, canvas.height);
+  pen.globalCompositeOperation = 'source-over';
+}
+
+function spotOf(event) {
+  const box = $('canvas').getBoundingClientRect();
+  const scale = brush.mask.width / Math.max(box.width, 1);
+  return { x: (event.clientX - box.left) * scale, y: (event.clientY - box.top) * scale, reach: brush.size.radius * scale };
+}
+
+function dab(from, to) {
+  const pen = maskContext(brush.mask);
+  pen.globalCompositeOperation = 'source-over';
+  pen.strokeStyle = pen.fillStyle = '#ffffff';
+  pen.lineCap = pen.lineJoin = 'round';
+  pen.lineWidth = to.reach * 2;
+  pen.beginPath();
+  pen.moveTo(from.x, from.y);
+  pen.lineTo(to.x, to.y);
+  pen.stroke();
+  pen.beginPath();
+  pen.arc(to.x, to.y, to.reach, 0, Math.PI * 2);
+  pen.fill();
+  showMask();
+}
+
+function placeRing(event) {
+  const ring = $('brush-ring');
+  const over = brush.on && !brush.active && event && event.target === $('canvas');
+  ring.hidden = !over;
+  if (!over) return;
+  const side = brush.size.radius * 2;
+  ring.style.width = ring.style.height = `${side}px`;
+  ring.style.transform = `translate(${event.clientX - side / 2}px, ${event.clientY - side / 2}px)`;
+}
+
+function startStroke(event) {
+  if (!brush.on || brush.active || event.target !== $('canvas')) return;
+  if (event.button !== 0 || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
+  event.stopPropagation();
+  event.preventDefault();
+  viewer.setOrbitEnabled(false);
+  brush.painting = true;
+  brush.pointer = event.pointerId;
+  $('canvas').setPointerCapture?.(event.pointerId);
+  const spot = spotOf(event);
+  brush.last = spot;
+  dab(spot, spot);
+}
+
+function moveStroke(event) {
+  placeRing(event);
+  if (!brush.painting || event.pointerId !== brush.pointer) return;
+  const spot = spotOf(event);
+  dab(brush.last, spot);
+  brush.last = spot;
+}
+
+function endStroke(event) {
+  if (!brush.painting || event.pointerId !== brush.pointer) return;
+  brush.painting = false;
+  brush.pointer = null;
+  viewer.setOrbitEnabled(true);
+  brush.painted = true;
+  status.brush.painted = true;
+  if (!state.job) $('go').disabled = false;
+}
+
+function paintComposer() {
+  const on = brush.on;
+  status.brush.on = on;
+  $('create').classList.toggle('brushing', on);
+  $('app').classList.toggle('painting', on);
+  $('brush-tools').hidden = !on;
+  $('mask-canvas').hidden = !on;
+  if (!on) $('brush-ring').hidden = true;
+  $('brush-toggle').classList.toggle('on', on);
+  $('brush-toggle').setAttribute('aria-pressed', String(on));
+  for (const button of document.querySelectorAll('.size')) button.setAttribute('aria-pressed', String(button.dataset.size === brush.size.name));
+  $('prompt').placeholder = words().placeholder;
+  $('prompt').setAttribute('aria-label', on ? 'Describe the change' : 'Describe an object');
+  if (!state.job) {
+    $('go').textContent = words().go;
+    $('go').disabled = on && !brush.painted;
+  }
+}
+
+function enterBrush() {
+  if (!viewer || !state.asset || state.job || brush.on) return;
+  closeMenu();
+  say(null);
+  brush.on = true;
+  brush.draft = $('prompt').value;
+  $('prompt').value = '';
+  $('prompt').hidden = false;
+  viewer.setBrushing(true);
+  sizeMask();
+  paintComposer();
+  growPrompt();
+}
+
+function exitBrush() {
+  if (!brush.on) return;
+  brush.on = brush.painting = false;
+  clearMask();
+  viewer?.setBrushing(false);
+  viewer?.setOrbitEnabled(true);
+  $('prompt').value = brush.draft;
+  $('prompt').hidden = Boolean(state.upload);
+  paintComposer();
+  growPrompt();
+}
+
+function pickBrush(name) {
+  brush.size = BRUSHES.find((size) => size.name === name) || brush.size;
+  paintComposer();
+}
+
+function stepBrush(by) {
+  const at = Math.min(Math.max(BRUSHES.indexOf(brush.size) + by, 0), BRUSHES.length - 1);
+  pickBrush(BRUSHES[at].name);
+}
+
+async function touchUp() {
+  if (state.job || !brush.painted || !state.asset || !viewer) return;
+  say(null);
+  brush.active = true;
+  brush.kind = 'touchup';
+  $('brush-ring').hidden = true;
+  busy(true);
+  state.progress = 0;
+  progress({ status: 'queued', stages: [] });
+  const body = { camera: viewer.getCameraState(), mask: brush.mask.toDataURL('image/png'), prompt: $('prompt').value.trim() };
+  try {
+    watch(await api(`/api/assets/${encodeURIComponent(state.asset.name)}/touchup`, body));
+  } catch (problem) {
+    note(problem);
+    brush.active = false;
+    brush.kind = null;
+    busy(false);
+    $('progress-bar').hidden = true;
+    say(problem.code === 0 ? SAY.offline : SAY.touchup);
+  }
+}
+
+function brushKeys(event) {
+  if (!brush.on || settingsOpen() || event.isComposing) return;
+  const typing = ['TEXTAREA', 'INPUT', 'SELECT'].includes(document.activeElement?.tagName);
+  if (event.key === 'Escape' && !brush.active && !menuOpen()) {
+    event.preventDefault();
+    exitBrush();
+  } else if (!typing && (event.key === '[' || event.key === ']')) {
+    event.preventDefault();
+    stepBrush(event.key === ']' ? 1 : -1);
+  }
+}
+
+function comparing(on) {
+  if ($('touchup-preview').hidden) return;
+  $('touchup-preview').classList.toggle('comparing', on && Boolean($('touchup-before').dataset.url));
 }
 
 function remote(info) {
@@ -739,11 +1000,13 @@ async function switched() {
   stopWatching();
   materializer?.cancel();
   viewer?.clear();
+  exitBrush();
   state.asset = null;
   state.current = null;
   status.asset = null;
   status.triangles = null;
   $('download').hidden = true;
+  $('brush-toggle').hidden = true;
   delete $('alert-close').dataset.job;
   say(null);
   await loadLibrary(null);
@@ -875,6 +1138,35 @@ $('quality-toggle').addEventListener('click', cycleQuality);
 $('approval-continue').addEventListener('click', () => act('approve').catch(note));
 $('approval-retry').addEventListener('click', () => act('retry').catch(note));
 $('approval-cancel').addEventListener('click', () => act('cancel').catch(note));
+
+$('brush-toggle').addEventListener('click', () => (brush.on ? exitBrush() : enterBrush()));
+$('brush-clear').addEventListener('click', clearMask);
+$('brush-cancel').addEventListener('click', exitBrush);
+for (const button of document.querySelectorAll('.size')) button.addEventListener('click', () => pickBrush(button.dataset.size));
+$('app').addEventListener('pointerdown', startStroke, true);
+window.addEventListener('pointermove', moveStroke);
+window.addEventListener('pointerup', endStroke);
+window.addEventListener('pointercancel', endStroke);
+$('canvas').addEventListener('pointerleave', () => {
+  if (!brush.painting) $('brush-ring').hidden = true;
+});
+document.addEventListener('keydown', brushKeys);
+if (viewer) {
+  viewer.controls.addEventListener('start', () => {
+    if (brush.on && !brush.painting && !brush.active) clearMask();
+  });
+  new ResizeObserver(() => {
+    if (brush.on && !brush.active) window.requestAnimationFrame(sizeMask);
+  }).observe($('canvas').parentElement);
+}
+for (const kind of ['pointerdown', 'pointerup', 'pointerleave', 'pointercancel']) $('touchup-preview').addEventListener(kind, () => comparing(kind === 'pointerdown'));
+$('touchup-preview').addEventListener('keydown', (event) => {
+  if (event.key === ' ' || event.key === 'Enter') {
+    event.preventDefault();
+    comparing(true);
+  }
+});
+$('touchup-preview').addEventListener('keyup', () => comparing(false));
 
 $('alert-close').addEventListener('click', () => {
   if ($('alert-close').dataset.job) memory.setItem('foundry3d.dismissed', $('alert-close').dataset.job);
