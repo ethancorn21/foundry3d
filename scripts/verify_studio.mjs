@@ -17,10 +17,14 @@ page.on('response', (response) => { if (response.status() >= 400) problems.push(
 
 await page.goto(url, { waitUntil: 'load' });
 await page.waitForFunction(() => ['ready', 'failed', 'unavailable'].includes(window.foundry3d?.viewer), null, { timeout: 60000 });
-await page.waitForFunction(() => [...document.querySelectorAll('#views img')].every((image) => image.complete && image.naturalWidth > 0), null, { timeout: 30000 });
-await page.click('#tool-box');
-await page.click('#tool-spin');
 await page.waitForTimeout(1500);
+await page.click('#material-toggle');
+const menuOptions = await page.locator('#material-menu .option').count();
+await page.keyboard.press('Escape');
+await page.fill('#material-input', 'wood');
+const swatch = await page.evaluate(() => document.getElementById('material-swatch').style.background);
+await page.fill('#material-input', '');
+await page.keyboard.press('Escape');
 
 const state = await page.evaluate(async () => {
   const canvas = document.getElementById('canvas');
@@ -38,17 +42,16 @@ const state = await page.evaluate(async () => {
     triangles: window.foundry3d.triangles,
     scriptErrors: window.foundry3d.errors,
     drawnPixelShare: drawn / (64 * 64),
-    views: document.querySelectorAll('#views img').length,
-    history: document.querySelectorAll('#history .card').length,
-    verdict: document.querySelector('#overlay .verdict')?.textContent,
-    download: document.getElementById('download').getAttribute('href'),
-    stages: (await (await fetch('/api/presets')).json()).stages.length,
-    lighting: document.querySelectorAll('#tool-light option').length,
+    canvas: Boolean(canvas && canvas.width > 0 && canvas.height > 0),
+    material: Boolean(document.getElementById('material-input')),
+    history: document.querySelectorAll('#history .thumb').length,
+    download: document.getElementById('download').hidden ? null : document.getElementById('download').getAttribute('href'),
+    alert: window.foundry3d.alert,
   };
 });
 await page.screenshot({ path: shot });
 await browser.close();
 
-const failed = problems.length > 0 || state.scriptErrors.length > 0 || state.viewer !== 'ready' || state.drawnPixelShare < 0.05 || state.views !== 7;
-console.log(JSON.stringify({ ok: !failed, url, screenshot: shot, problems, ...state }, null, 1));
+const failed = problems.length > 0 || state.scriptErrors.length > 0 || state.viewer !== 'ready' || state.drawnPixelShare < 0.05 || !state.canvas || !state.material || state.history < 1 || !state.download || menuOptions !== 8 || !swatch;
+console.log(JSON.stringify({ ok: !failed, url, screenshot: shot, problems, menuOptions, swatch, ...state }, null, 1));
 process.exit(failed ? 1 : 0);

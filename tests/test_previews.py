@@ -335,7 +335,9 @@ def test_studio_serves_the_materialization_script(studio):
     status, headers, body = get(studio + '/static/materialize.js')
     assert status == 200 and headers['Content-Type'].startswith('text/javascript') and b'InstancedMesh' in body and b'clippingPlanes' in body
     page = get(studio + '/')[2]
-    assert b'id="tool-replay"' in page and b'id="stage-badge"' in page
+    script = get(studio + '/static/app.js')[2]
+    assert b'/static/app.js' in page and b"from '/static/materialize.js'" in script and b'materializer.step(' in script
+    assert b'id="stage-badge"' not in page and b'id="tool-replay"' not in page
 
 
 def test_point_cloud_drops_stray_depths(tmp_path):

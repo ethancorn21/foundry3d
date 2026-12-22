@@ -31,6 +31,28 @@ def test_prompt_runs_every_stage_over_http_and_returns_a_typed_result(ready, fak
     assert (result.out_dir / 'asset.json').is_file()
 
 
+def test_material_prompt_folds_into_the_picture_prompt_and_its_own_key(ready, fake_comfy):
+    with Foundry(ready) as foundry:
+        result = foundry.generate(prompt='a carved dragon.', material_prompt='  frosted jade ')
+    sent = fake_comfy.prompts[0]['words']['inputs']['prompt']
+    assert 'a carved dragon, made of frosted jade' in sent
+    assert result.prompt == 'a carved dragon.' and result.name == 'a-carved-dragon'
+    assert result.settings['material'] == 'native' and result.settings['material_prompt'] == 'frosted jade'
+    assert result.qa_report['material'] == 'native'
+    plain = GenerateOptions(prompt='a carved dragon.')
+    assert plain.request_key() != GenerateOptions(prompt='a carved dragon.', material_prompt='frosted jade').request_key()
+    assert plain.request_key() == GenerateOptions(prompt='a carved dragon.', material_prompt=None).request_key()
+    assert result.request_key == GenerateOptions(prompt='a carved dragon.', material_prompt='frosted jade').request_key()
+
+
+def test_raw_material_prompt_is_appended_and_images_refuse_it(ready, fake_comfy, tmp_path):
+    with Foundry(ready) as foundry:
+        foundry.generate(prompt='a jug', material_prompt='brushed copper', raw_prompt=True)
+        assert fake_comfy.prompts[0]['words']['inputs']['prompt'].startswith('a jug, brushed copper')
+        with pytest.raises(ValueError, match='pick a material preset'):
+            foundry.generate(image=subject_picture(tmp_path / 'p.png'), material_prompt='brushed copper')
+
+
 def test_same_request_is_served_from_the_library(ready, fake_comfy):
     with Foundry(ready) as foundry:
         first = foundry.generate(prompt='a clay jug')

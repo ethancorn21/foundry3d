@@ -1,4 +1,4 @@
-import { Viewer, LIGHTING } from '/static/viewer.js';
+import { Viewer } from '/static/viewer.js';
 import { Materializer } from '/static/materialize.js';
 
 const $ = (id) => document.getElementById(id);
@@ -13,135 +13,330 @@ const memory = (() => {
   }
 })();
 
-const SWATCHES = { native: 'conic-gradient(#c96f4a, #d9b25f, #6f9c6a, #5d7fb5, #c96f4a)' };
-const MARKS = { done: '✓', cached: '✓', failed: '×', skipped: '–' };
 const FINISHED = ['done', 'failed'];
-const REPLAY_DWELL = 0.9;
-const VERDICTS = { pass: 'QUALITY GATE PASSED', warn: 'WARN · FINISHED BEST EFFORT', fail: 'QUALITY GATE FAILED' };
-const state = { source: 'prompt', material: 'native', plinth: 'none', upload: null, job: null, current: null, timer: null, assets: [], stages: [], asset: null, fed: 0, watching: false, building: false };
-const status = { viewer: 'idle', errors: [], warnings: [], build: 'idle', stage: null, stages: [], alert: null, verdict: null };
+const COMPLETE = ['done', 'cached', 'skipped'];
+const IMAGE_TYPES = /^image\/(png|jpeg|webp)$/;
+const PROMPT_MAX = 168;
+const ALERT_LINGER = 8000;
+const AUTO_SWATCH = 'conic-gradient(#5d8ff5, #6cc6c2, #9b82f3, #d97aa6, #5d8ff5)';
+const PRESETS = [
+  { name: 'native', label: 'Auto', aliases: ['auto', 'native', 'native-pbr'], swatch: AUTO_SWATCH },
+  { name: 'bronze', label: 'Bronze', aliases: [], swatch: '#70502f' },
+  { name: 'marble', label: 'Marble', aliases: [], swatch: '#e6e0d6' },
+  { name: 'terracotta', label: 'Terracotta', aliases: [], swatch: '#b86645' },
+  { name: 'aged-wood', label: 'Wood', aliases: ['wood', 'aged-wood'], swatch: '#6b472b' },
+  { name: 'iron', label: 'Iron', aliases: [], swatch: '#4d4d4f' },
+  { name: 'limestone', label: 'Limestone', aliases: ['stone'], swatch: '#ccbd9e' },
+  { name: 'gold', label: 'Gold', aliases: [], swatch: '#f2b852' },
+];
+const SAY = {
+  failed: "Couldn't generate that. Try again.",
+  start: "Couldn't start that. Try again.",
+  offline: "Couldn't reach foundry3d. Check that it's running.",
+  file: 'Use a PNG, JPEG, or WebP image.',
+  image: "That image couldn't be used. Try another.",
+  open: "Couldn't open that creation.",
+  webgl: "3D preview isn't available in this browser.",
+  load: 'Something went wrong. Reload to try again.',
+};
+
+const state = { upload: null, job: null, current: null, assets: [], asset: null, fed: 0, watching: false, building: false, progress: 0, timer: null, options: [], highlight: -1 };
+const status = { viewer: 'idle', asset: null, triangles: null, errors: [], warnings: [], build: 'idle', stage: null, stages: [], alert: null };
 window.foundry3d = status;
 window.addEventListener('error', (event) => status.errors.push(String(event.message)));
 window.addEventListener('unhandledrejection', (event) => status.errors.push(String(event.reason?.message || event.reason)));
+
+class Refused extends Error {
+  constructor(code) {
+    super(`request refused (${code})`);
+    this.code = code;
+  }
+}
 
 let viewer = null;
 try {
   viewer = new Viewer($('canvas'));
 } catch (problem) {
   status.viewer = 'unavailable';
-  $('empty').innerHTML = '<strong>3D view unavailable</strong><span>This browser could not start WebGL. Downloads and the contact sheet still work.</span>';
+  status.warnings.push(String(problem?.message || problem));
 }
 
-function badge(entry, note = '') {
-  $('stage-badge').hidden = !entry;
-  if (!entry) return;
-  $('stage-count').textContent = `STAGE ${entry.index + 1}/${state.stages.length}`;
-  $('stage-name').textContent = entry.label.toUpperCase();
-  $('stage-note').textContent = note;
-  $('stage-badge').classList.toggle('settled', Boolean(entry.settled && entry.kind === 'final'));
-  $('stage-ticks').replaceChildren(...state.stages.map((_, index) => element('u', { className: index < entry.index || (index === entry.index && entry.settled) ? 'lit' : index === entry.index ? 'now' : '' })));
-}
+const materializer = viewer ? new Materializer(viewer, staged) : null;
 
 function staged(entry) {
   if (entry.problem) {
     status.warnings.push(`${entry.kind}: ${entry.problem}`);
     return;
   }
-  status.stage = { kind: entry.kind, index: entry.index, label: entry.label, settled: entry.settled };
+  status.stage = { kind: entry.kind, index: entry.index, settled: entry.settled };
   if (entry.settled) status.stages.push(entry.kind);
-  badge(entry, status.build === 'replay' ? 'replaying saved build' : $('stage-note').textContent);
 }
 
-const materializer = viewer ? new Materializer(viewer, staged) : null;
-
-function verdictOf(asset) {
-  return asset.verdict || (asset.passed ? 'pass' : 'fail');
+function note(problem) {
+  status.errors.push(String(problem?.message || problem));
 }
 
-function openEdges(asset) {
-  return asset.openEdges ?? asset.nonManifoldEdges ?? 0;
+function element(tag, properties = {}, children = []) {
+  const node = Object.assign(document.createElement(tag), properties);
+  for (const child of [].concat(children)) node.append(child);
+  return node;
 }
 
-function shortVerdict(asset) {
-  const verdict = verdictOf(asset);
-  if (verdict === 'pass') return 'PASS';
-  const open = openEdges(asset);
-  return `${verdict.toUpperCase()}${open ? ` · ${open.toLocaleString()} open edge${open === 1 ? '' : 's'}` : ''}`;
+async function api(path, body) {
+  let response;
+  try {
+    response = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : undefined);
+  } catch {
+    throw new Refused(0);
+  }
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    if (payload.error) status.warnings.push(String(payload.error));
+    throw new Refused(response.status);
+  }
+  return payload;
 }
 
-function notice(asset) {
-  const verdict = asset ? verdictOf(asset) : 'pass';
-  status.verdict = asset ? verdict : null;
-  $('notice').hidden = verdict === 'pass';
-  $('notice').className = `notice ${verdict}`;
-  if (verdict === 'pass') return;
-  const open = openEdges(asset);
-  const what = open ? `${open.toLocaleString()} open edge${open === 1 ? '' : 's'} left` : (asset.problems || [])[0] || 'see Bounds + QA';
-  $('notice').textContent = verdict === 'warn' ? `WARN · finished best effort, not watertight: ${what}` : `FAIL · ${what}`;
+let alertTimer = null;
+
+function say(text, sticky = false) {
+  window.clearTimeout(alertTimer);
+  status.alert = text || null;
+  $('alert').hidden = !text;
+  if (!text) return;
+  $('alert-text').textContent = text;
+  if (!sticky) alertTimer = window.setTimeout(() => say(null), ALERT_LINGER);
 }
 
-function failedStage(job) {
-  const index = job.stages.findIndex((stage) => stage.status === 'failed');
-  return index < 0 ? '' : ` at stage ${index + 1}/${job.stages.length} · ${job.stages[index].title}`;
+function humanize(name) {
+  const words = String(name).replace(/-\d+$/, '').replace(/[-_]+/g, ' ').trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : 'Untitled';
 }
 
-function alertJob(job) {
-  status.alert = job ? job.id : null;
-  $('alert').hidden = !job;
-  if (!job) return;
-  const lines = String(job.error || 'unknown error').split('\n').map((line) => line.trim()).filter(Boolean);
-  $('alert-title').textContent = `Generation failed${failedStage(job)}`;
-  $('alert-text').textContent = `“${job.label}” was not added to the history. ${lines[lines.length - 1]}`;
-  $('alert-detail').textContent = job.error || '';
-  $('alert-close').onclick = () => {
-    memory.setItem('foundry3d.dismissed', job.id);
-    alertJob(null);
+function keyOf(text) {
+  return text.trim().toLowerCase().replace(/[_\s]+/g, '-');
+}
+
+function presetFor(text) {
+  const key = keyOf(text);
+  if (!key) return PRESETS[0];
+  return PRESETS.find((preset) => preset.name === key || keyOf(preset.label) === key || preset.aliases.includes(key)) || null;
+}
+
+function chosenMaterial() {
+  const text = $('material-input').value.trim();
+  const preset = presetFor(text);
+  if (preset) return { material: preset.name };
+  if (state.upload) return { material: 'native' };
+  return { material: 'native', material_prompt: text };
+}
+
+function paintSwatch() {
+  const preset = presetFor($('material-input').value);
+  $('material-swatch').style.background = preset ? preset.swatch : '';
+  $('material-swatch').classList.toggle('custom', !preset);
+}
+
+function remember() {
+  memory.setItem('foundry3d.material', $('material-input').value.trim());
+}
+
+function setMaterial(text) {
+  $('material-input').value = text;
+  paintSwatch();
+  remember();
+}
+
+function restoreMaterial() {
+  const saved = memory.getItem('foundry3d.material') || '';
+  const preset = presetFor(saved);
+  setMaterial(!preset ? saved : preset.name === 'native' ? '' : preset.label);
+}
+
+function menuOpen() {
+  return !$('material-menu').hidden;
+}
+
+function filtered() {
+  const text = $('material-input').value.trim().toLowerCase();
+  if (!text || state.upload || presetFor(text)) return PRESETS;
+  return PRESETS.filter((preset) => preset.label.toLowerCase().includes(text) || preset.aliases.some((alias) => alias.includes(text)));
+}
+
+function renderMenu() {
+  state.options = filtered();
+  const current = presetFor($('material-input').value);
+  if (state.highlight >= state.options.length) state.highlight = state.options.length - 1;
+  $('material-menu').replaceChildren(...state.options.map((preset, index) => {
+    const option = element('div', { className: 'option', id: `material-option-${preset.name}`, role: 'option' }, [
+      element('i', { className: 'swatch', style: `background:${preset.swatch}` }),
+      element('span', { textContent: preset.label }),
+    ]);
+    option.setAttribute('aria-selected', String(current === preset));
+    option.classList.toggle('active', index === state.highlight);
+    option.addEventListener('mousedown', (event) => event.preventDefault());
+    option.addEventListener('click', () => pick(preset));
+    option.addEventListener('mousemove', () => {
+      if (state.highlight === index) return;
+      state.highlight = index;
+      renderMenu();
+    });
+    return option;
+  }));
+  const active = state.options[state.highlight];
+  if (active) $('material-input').setAttribute('aria-activedescendant', `material-option-${active.name}`);
+  else $('material-input').removeAttribute('aria-activedescendant');
+  return state.options.length > 0;
+}
+
+function openMenu() {
+  const any = renderMenu();
+  $('material-menu').hidden = !any;
+  $('material-box').classList.toggle('open', any);
+  $('material-input').setAttribute('aria-expanded', String(any));
+}
+
+function closeMenu() {
+  state.highlight = -1;
+  $('material-menu').hidden = true;
+  $('material-box').classList.remove('open');
+  $('material-input').setAttribute('aria-expanded', 'false');
+  $('material-input').removeAttribute('aria-activedescendant');
+}
+
+function pick(preset) {
+  setMaterial(preset.name === 'native' ? '' : preset.label);
+  closeMenu();
+}
+
+function moveHighlight(by) {
+  if (!menuOpen()) {
+    openMenu();
+    if (!menuOpen()) return;
+  }
+  const count = state.options.length;
+  state.highlight = state.highlight < 0 ? (by > 0 ? 0 : count - 1) : (state.highlight + by + count) % count;
+  renderMenu();
+  document.getElementById(`material-option-${state.options[state.highlight].name}`)?.scrollIntoView({ block: 'nearest' });
+}
+
+function materialKeys(event) {
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    moveHighlight(event.key === 'ArrowDown' ? 1 : -1);
+  } else if (event.key === 'Enter') {
+    event.preventDefault();
+    if (event.isComposing) return;
+    if (menuOpen() && state.options[state.highlight]) pick(state.options[state.highlight]);
+    else if (menuOpen()) closeMenu();
+    else $('create').requestSubmit();
+  } else if (event.key === 'Escape' && menuOpen()) {
+    event.preventDefault();
+    closeMenu();
+  }
+}
+
+function growPrompt() {
+  const box = $('prompt');
+  box.style.height = 'auto';
+  box.style.height = `${Math.min(box.scrollHeight, PROMPT_MAX)}px`;
+}
+
+function takeFile(file) {
+  if (!file) return;
+  if (!IMAGE_TYPES.test(file.type)) {
+    say(SAY.file);
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    state.upload = { name: file.name, data: reader.result };
+    $('image-thumb').src = reader.result;
+    $('image-name').textContent = file.name;
+    $('image-name').title = file.name;
+    $('image-chip').hidden = false;
+    $('prompt').hidden = true;
+    $('material-input').readOnly = true;
+    $('create').classList.add('with-image');
+    if (!presetFor($('material-input').value)) setMaterial('');
+    say(null);
   };
+  reader.onerror = () => say(SAY.image);
+  reader.readAsDataURL(file);
 }
 
-function settle(asset, measured) {
-  $('empty').hidden = true;
-  overlay(asset, measured);
-  status.viewer = 'ready';
-  status.asset = asset.name;
-  status.triangles = measured.triangles;
+function clearImage() {
+  state.upload = null;
+  $('file').value = '';
+  $('image-thumb').removeAttribute('src');
+  $('image-chip').hidden = true;
+  $('prompt').hidden = false;
+  $('material-input').readOnly = false;
+  $('create').classList.remove('with-image');
+  growPrompt();
+  $('prompt').focus();
+}
+
+function busy(on) {
+  $('go').disabled = on;
+  $('go').textContent = on ? 'Creating…' : 'Create';
+  $('create').classList.toggle('busy', on);
+}
+
+function progress(job) {
+  const bar = $('progress-bar');
+  bar.hidden = false;
+  const waiting = job.status === 'queued' || !job.stages?.length;
+  bar.classList.toggle('waiting', waiting);
+  if (waiting) return;
+  const stages = job.stages;
+  const complete = stages.filter((stage) => COMPLETE.includes(stage.status)).length;
+  const now = stages.find((stage) => stage.status === 'running');
+  const partial = now ? Math.min(Math.max(now.progress ?? 0.1, 0.05), 0.95) : 0;
+  const share = job.status === 'done' ? 1 : (complete + partial) / stages.length;
+  state.progress = Math.max(state.progress, Math.min(share, 1));
+  bar.firstElementChild.style.width = `${(state.progress * 100).toFixed(1)}%`;
+}
+
+function endProgress() {
+  const bar = $('progress-bar');
+  bar.classList.remove('waiting');
+  bar.firstElementChild.style.width = '100%';
+  window.setTimeout(() => {
+    if (state.job) return;
+    bar.hidden = true;
+    bar.firstElementChild.style.width = '0%';
+  }, 500);
 }
 
 function running(job) {
-  const index = job.stages.findIndex((stage) => stage.status === 'running');
-  return index < 0 ? null : { ...job.stages[index], index };
+  return job.stages.find((stage) => stage.status === 'running') || null;
 }
 
 function feed(job) {
   if (!materializer || !state.watching) return;
-  const now = running(job);
-  if (!state.building && (job.previews.length || now)) {
+  if (!state.building && (job.previews.length || running(job))) {
     state.building = true;
     status.build = 'live';
     status.stages = [];
     status.viewer = 'building';
+    viewer.spin();
     materializer.begin();
-    $('empty').hidden = true;
-    $('tool-replay').disabled = true;
     $('download').hidden = true;
-    $('overlay').replaceChildren();
   }
   if (!state.building) return;
   for (const entry of job.previews.slice(state.fed)) materializer.step(entry);
   state.fed = job.previews.length;
-  const note = now ? `now: ${now.title} · ${now.model}${now.progress != null ? ` ${Math.round(now.progress * 100)}%` : ''}` : '';
-  if (status.stage && state.fed) $('stage-note').textContent = note;
-  else if (now) badge({ kind: now.key, index: now.index, label: now.title, settled: false }, `${now.model}${now.progress != null ? ` ${Math.round(now.progress * 100)}%` : ''}`);
 }
 
 function watch(job) {
   state.job = job.id;
   state.fed = 0;
+  state.progress = 0;
   state.watching = true;
   state.building = false;
   status.stage = null;
-  $('go').disabled = true;
-  $('go').textContent = 'Working…';
+  busy(true);
   onJob(job);
   if (FINISHED.includes(job.status)) return;
   if (!window.EventSource) {
@@ -162,151 +357,9 @@ function watch(job) {
 
 function onJob(job) {
   if (state.job !== job.id) return;
-  renderJob(job);
+  progress(job);
   feed(job);
-  if (FINISHED.includes(job.status)) finish(job).catch((problem) => status.errors.push(String(problem.message || problem)));
-}
-
-async function finish(job) {
-  state.job = null;
-  $('go').disabled = false;
-  $('go').textContent = 'Generate asset';
-  const built = state.building;
-  state.building = state.watching = false;
-  await refreshHistory();
-  if (built) await materializer.idle();
-  $('tool-replay').disabled = false;
-  status.build = 'idle';
-  const measured = built && !materializer.active ? materializer.measured : null;
-  $('stage-note').textContent = '';
-  if (job.asset) return show(job.asset.name, measured);
-  if (job.status === 'failed') alertJob(job);
-  if (built) materializer.cancel();
-  badge(null);
-  if (state.current) {
-    await show(state.current);
-    renderJob(job);
-    return;
-  }
-  status.viewer = 'empty';
-  $('empty').hidden = false;
-}
-
-async function replay() {
-  const asset = state.asset;
-  if (!materializer || !asset?.build?.length || state.building) return;
-  status.build = 'replay';
-  status.stages = [];
-  status.viewer = 'building';
-  const session = materializer.begin();
-  $('tool-replay').disabled = true;
-  for (const entry of asset.build) materializer.step(entry, entry.kind === 'final' ? 0 : REPLAY_DWELL);
-  await materializer.idle();
-  if (materializer.session !== session) return;
-  $('tool-replay').disabled = false;
-  status.build = 'idle';
-  $('stage-note').textContent = '';
-  if (materializer.measured && !materializer.active) settle(asset, materializer.measured);
-  else await show(asset.name);
-}
-
-async function api(path, body) {
-  const response = await fetch(path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : undefined);
-  const payload = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(payload.error || `request failed (${response.status})`);
-  return payload;
-}
-
-function element(tag, properties = {}, children = []) {
-  const node = Object.assign(document.createElement(tag), properties);
-  for (const child of [].concat(children)) node.append(child);
-  return node;
-}
-
-function chips(host, entries, key) {
-  host.replaceChildren(...entries.map((entry) => {
-    const swatch = entry.swatch ? [element('i', { style: `background:${entry.swatch}` })] : [];
-    const button = element('button', { type: 'button', title: entry.summary || '' }, [...swatch, entry.label]);
-    button.setAttribute('aria-pressed', String(state[key] === entry.name));
-    button.addEventListener('click', () => {
-      state[key] = entry.name;
-      for (const other of host.children) other.setAttribute('aria-pressed', String(other === button));
-      if (key === 'material') $('material-hint').textContent = entry.summary;
-      memory.setItem(`foundry3d.${key}`, entry.name);
-    });
-    return button;
-  }));
-}
-
-function toggle(id, apply) {
-  const button = $(id);
-  button.addEventListener('click', () => {
-    const on = button.getAttribute('aria-pressed') !== 'true';
-    button.setAttribute('aria-pressed', String(on));
-    apply(on);
-  });
-}
-
-function setSource(source) {
-  state.source = source;
-  $('tab-prompt').setAttribute('aria-selected', String(source === 'prompt'));
-  $('tab-image').setAttribute('aria-selected', String(source === 'image'));
-  $('source-prompt').hidden = source !== 'prompt';
-  $('source-image').hidden = source !== 'image';
-}
-
-function takeFile(file) {
-  if (!file) return;
-  if (!/^image\/(png|jpeg|webp)$/.test(file.type)) {
-    $('form-note').textContent = 'Pictures must be PNG, JPEG or WebP.';
-    return;
-  }
-  const reader = new FileReader();
-  reader.onload = () => {
-    state.upload = { name: file.name, data: reader.result };
-    $('drop-preview').src = reader.result;
-    $('drop-preview').hidden = false;
-    $('drop-hint').hidden = true;
-    $('form-note').textContent = '';
-  };
-  reader.readAsDataURL(file);
-}
-
-function seconds(value) {
-  return value == null ? '' : value >= 60 ? `${Math.floor(value / 60)}m ${Math.round(value % 60)}s` : `${value.toFixed(1)}s`;
-}
-
-function renderJob(job) {
-  $('progress').hidden = false;
-  $('job-label').textContent = job.label;
-  $('job-state').textContent = job.status === 'queued' && job.queue_position > 1 ? `queued #${job.queue_position}` : job.status;
-  $('job-state').className = `state ${job.tone || job.status}`;
-  $('job-log').parentElement.hidden = !job.log.length;
-  $('steps').replaceChildren(...job.stages.map((stage, index) => {
-    const item = element('li', { className: stage.status }, [
-      element('span', { className: 'mark', textContent: MARKS[stage.status] || String(index + 1) }),
-      element('span', { className: 'what' }, [element('b', { textContent: stage.title }), element('small', { textContent: stage.status === 'cached' ? `${stage.model} · cached` : stage.status === 'skipped' ? `${stage.model} · skipped` : stage.model })]),
-      element('span', { className: 'took', textContent: stage.status === 'done' ? seconds(stage.seconds) : '' }),
-    ]);
-    if (stage.status === 'running' && stage.progress != null) item.append(element('span', { className: 'meter' }, [element('i', { style: `width:${Math.round(stage.progress * 100)}%` })]));
-    return item;
-  }));
-  $('job-error').hidden = !job.error;
-  $('job-error').textContent = job.error || '';
-  $('job-log').textContent = job.log.join('\n');
-}
-
-function renderPipeline(asset) {
-  if (state.job) return;
-  const timings = asset?.timings || {};
-  renderJob({
-    label: asset ? asset.name : 'Pipeline',
-    status: asset ? `${seconds(timings.total ?? 0) || '0.0s'} total` : 'idle',
-    tone: asset ? 'total' : 'idle',
-    stages: state.stages.map((stage) => ({ ...stage, status: !asset ? 'pending' : timings[stage.key] ? 'done' : 'cached', seconds: timings[stage.key] ?? null, progress: null })),
-    log: [],
-    error: null,
-  });
+  if (FINISHED.includes(job.status)) finish(job).catch(note);
 }
 
 async function poll() {
@@ -317,61 +370,59 @@ async function poll() {
     onJob(job);
     if (FINISHED.includes(job.status)) return;
   } catch (problem) {
-    $('form-note').textContent = String(problem.message);
+    note(problem);
+    if (problem.code === 404) return onJob({ id: ident, status: 'failed', stages: [], previews: [], asset: null });
   }
-  state.timer = window.setTimeout(poll, 1000);
+  state.timer = window.setTimeout(poll, 1500);
 }
 
-function overlay(asset, measured) {
-  const row = (label, value, tone = '') => [element('dt', { textContent: label }), element('dd', { textContent: value, className: tone })];
-  const clean = (count) => (count === 0 ? 'good' : 'bad');
-  const size = asset.size || [];
-  $('overlay').replaceChildren(
-    element('div', { className: `verdict ${verdictOf(asset)}`, textContent: VERDICTS[verdictOf(asset)] }),
-    element('dl', {}, [
-      ...row('triangles', Number(asset.triangles ?? measured?.triangles ?? 0).toLocaleString()),
-      ...row('closed solids', String(asset.solids ?? '?')),
-      ...row('non-manifold edges', String(openEdges(asset)), clean(openEdges(asset))),
-      ...row('inside-out solids', String(asset.insideOutSolids ?? '?'), clean(asset.insideOutSolids)),
-      ...row('size x y z (m)', size.map((value) => value.toFixed(3)).join(' × ')),
-      ...row('z min', (asset.zMin ?? 0).toFixed(3), Math.abs(asset.zMin ?? 0) < 1e-5 ? 'good' : 'bad'),
-      ...row('material / plinth', `${asset.material} / ${asset.plinth}`),
-      ...row('textures', `${asset.textureSize} px`),
-      ...(asset.vram ? row('VRAM estimate', `${asset.vram.total} MB`) : []),
-    ]),
-    ...(asset.problems || []).map((text) => element('div', { className: verdictOf(asset) === 'warn' ? 'note' : 'bad', textContent: text })),
-    ...(asset.warnings || []).map((text) => element('div', { className: 'note', textContent: text })),
-  );
+async function finish(job) {
+  state.job = null;
+  busy(false);
+  const built = state.building;
+  state.building = state.watching = false;
+  await refreshHistory().catch(note);
+  if (built) await materializer.idle();
+  endProgress();
+  status.build = 'idle';
+  const measured = built && !materializer.active ? materializer.measured : null;
+  if (job.asset) return show(job.asset.name, measured);
+  if (job.status === 'failed') {
+    say(SAY.failed, true);
+    $('alert-close').dataset.job = job.id;
+  }
+  if (built) materializer.cancel();
+  if (state.current) return show(state.current);
+  status.viewer = viewer ? 'empty' : status.viewer;
+}
+
+function settle(asset, measured) {
+  status.viewer = 'ready';
+  status.asset = asset.name;
+  status.triangles = measured.triangles;
 }
 
 async function show(name, adopted = null) {
-  const asset = await api(`/api/assets/${encodeURIComponent(name)}`);
+  let asset;
+  try {
+    asset = await api(`/api/assets/${encodeURIComponent(name)}`);
+  } catch (problem) {
+    note(problem);
+    say(SAY.open);
+    return;
+  }
   if (!adopted && materializer) {
     materializer.cancel();
     state.watching = state.building = false;
     status.build = 'idle';
-    $('tool-replay').disabled = false;
-    badge(null);
   }
   state.asset = asset;
-  $('tool-replay').hidden = !(materializer && asset.build?.length > 1);
   state.current = asset.name;
   memory.setItem('foundry3d.current', asset.name);
-  for (const card of $('history').children) card.setAttribute('aria-current', String(card.dataset.name === asset.name));
+  for (const thumb of $('history').children) thumb.setAttribute('aria-current', String(thumb.dataset.name === asset.name));
   $('download').href = `${asset.glb}?download=1`;
   $('download').setAttribute('download', `${asset.name}.glb`);
   $('download').hidden = false;
-  const views = Object.entries(asset.views || {});
-  $('gallery').hidden = !views.length;
-  $('sheet-link').href = asset.sheet || '#';
-  $('views').replaceChildren(...views.map(([view, url]) => {
-    const button = element('button', { type: 'button' }, [element('img', { src: url, alt: `${asset.name} ${view}` }), element('span', { textContent: view.replace('_', ' ') })]);
-    button.addEventListener('click', () => openLightbox(url, `${asset.name} · ${view.replace('_', ' ')}`));
-    return button;
-  }));
-  overlay(asset, null);
-  notice(asset);
-  renderPipeline(asset);
   if (!viewer) return;
   if (adopted) return settle(asset, adopted);
   status.viewer = 'loading';
@@ -379,131 +430,131 @@ async function show(name, adopted = null) {
     settle(asset, await viewer.load(asset.glb));
   } catch (problem) {
     status.viewer = 'failed';
-    status.errors.push(String(problem.message || problem));
-    $('empty').hidden = false;
-    $('empty').innerHTML = '<strong>Could not load this asset</strong><span></span>';
-    $('empty').lastChild.textContent = String(problem.message || problem);
+    note(problem);
+    say(SAY.open);
   }
-}
-
-function openLightbox(url, caption) {
-  $('lightbox-image').src = url;
-  $('lightbox-caption').textContent = caption;
-  $('lightbox').hidden = false;
-  $('lightbox-close').focus();
 }
 
 async function refreshHistory() {
   const { assets } = await api('/api/assets');
   state.assets = assets;
-  $('history-count').textContent = assets.length ? String(assets.length) : '';
-  $('history-empty').hidden = assets.length > 0;
+  $('history').hidden = assets.length === 0;
   $('history').replaceChildren(...assets.map((asset) => {
-    const thumb = asset.views?.quarter || asset.views?.front;
-    const card = element('button', { type: 'button', className: 'card' }, [
-      thumb ? element('img', { src: thumb, alt: '', loading: 'lazy' }) : element('span', { className: 'blank' }),
-      element('span', {}, [
-        element('b', { textContent: asset.name }),
-        element('small', { textContent: `${Number(asset.triangles || 0).toLocaleString()} tris · ${asset.material}${asset.plinth !== 'none' ? ` · ${asset.plinth}` : ''}` }),
-        element('small', { className: `badge ${verdictOf(asset)}`, textContent: shortVerdict(asset) }),
-      ]),
-    ]);
-    card.dataset.name = asset.name;
-    card.title = asset.prompt || asset.name;
-    card.setAttribute('aria-current', String(asset.name === state.current));
-    card.addEventListener('click', () => show(asset.name));
-    return card;
+    const picture = asset.views?.quarter || asset.views?.front || asset.reference;
+    const label = asset.prompt || humanize(asset.name);
+    const thumb = element('button', { type: 'button', className: 'thumb', title: label }, picture ? [element('img', { src: picture, alt: '', loading: 'lazy', draggable: false })] : []);
+    thumb.dataset.name = asset.name;
+    thumb.setAttribute('aria-label', label);
+    thumb.setAttribute('aria-current', String(asset.name === state.current));
+    thumb.addEventListener('click', () => show(asset.name).catch(note));
+    return thumb;
   }));
 }
 
 async function submit(event) {
   event.preventDefault();
+  closeMenu();
+  if (state.job || $('go').disabled) return;
   const prompt = $('prompt').value.trim();
-  if (state.source === 'prompt' && !prompt) {
-    $('form-note').textContent = 'Describe the object first.';
+  if (!state.upload && !prompt) {
+    $('prompt').focus();
+    $('create').classList.remove('nudge');
+    void $('create').offsetWidth;
+    $('create').classList.add('nudge');
     return;
   }
-  if (state.source === 'image' && !state.upload) {
-    $('form-note').textContent = 'Choose a picture first.';
-    return;
-  }
-  $('form-note').textContent = '';
-  alertJob(null);
-  $('go').disabled = true;
-  $('go').textContent = 'Working…';
+  say(null);
+  remember();
+  busy(true);
+  state.progress = 0;
+  progress({ status: 'queued', stages: [] });
+  const body = state.upload
+    ? { prompt: null, image: state.upload, options: { material: chosenMaterial().material } }
+    : { prompt, image: null, options: chosenMaterial() };
   try {
-    const job = await api('/api/jobs', {
-      prompt: state.source === 'prompt' ? prompt : null,
-      image: state.source === 'image' ? state.upload : null,
-      options: { material: state.material, plinth: state.plinth, tris: Number($('tris').value), texture_res: Number($('texture').value), seed: Number($('seed').value), size: Number($('size').value) },
-    });
-    watch(job);
+    watch(await api('/api/jobs', body));
   } catch (problem) {
-    $('form-note').textContent = String(problem.message);
-    $('go').disabled = false;
-    $('go').textContent = 'Generate asset';
+    note(problem);
+    busy(false);
+    $('progress-bar').hidden = true;
+    say(problem.code === 0 ? SAY.offline : state.upload ? SAY.image : SAY.start);
   }
 }
 
 async function start() {
-  const presets = await api('/api/presets');
-  state.material = memory.getItem('foundry3d.material') || presets.defaults.material;
-  state.plinth = memory.getItem('foundry3d.plinth') || presets.defaults.plinth;
-  const shown = ['native', 'bronze', 'marble', 'terracotta', 'aged-wood', 'iron', 'limestone', 'gold'];
-  const looks = shown.map((name) => presets.materials.find((entry) => entry.name === name)).filter(Boolean).map((entry) => ({
-    ...entry,
-    label: entry.name === 'aged-wood' ? 'Wood' : entry.label,
-    swatch: entry.tint ? `rgb(${entry.tint.map((value) => Math.round(value * 255)).join(',')})` : SWATCHES.native,
-  }));
-  chips($('materials'), looks, 'material');
-  $('material-hint').textContent = (looks.find((entry) => entry.name === state.material) || looks[0]).summary;
-  chips($('plinths'), presets.plinths.map((entry) => ({ ...entry, label: entry.name[0].toUpperCase() + entry.name.slice(1) })), 'plinth');
-  $('texture').replaceChildren(...presets.textureSizes.map((size) => element('option', { value: size, textContent: `${size} px`, selected: size === presets.defaults.texture_res })));
-  $('tool-light').replaceChildren(...Object.entries(LIGHTING).map(([name, look]) => element('option', { value: name, textContent: look.label })));
-  $('library').textContent = presets.library;
-  state.stages = presets.stages;
-  renderPipeline(null);
+  restoreMaterial();
+  growPrompt();
+  if (!viewer) say(SAY.webgl, true);
   await refreshHistory();
   const wanted = new URLSearchParams(window.location.search).get('asset') || memory.getItem('foundry3d.current');
   const first = state.assets.find((asset) => asset.name === wanted) || state.assets[0];
   if (first) await show(first.name);
   else status.viewer = viewer ? 'empty' : status.viewer;
-  api('/api/environment').then((report) => {
-    const failing = report.checks.filter((entry) => entry.status === 'fail');
-    $('environment').className = `environment ${report.ok ? 'ok' : 'fail'}`;
-    $('environment-text').textContent = report.ok ? 'environment ready' : `not ready: ${failing.map((entry) => entry.name).join(', ')}`;
-    $('environment').title = report.checks.map((entry) => `${entry.status.toUpperCase()}  ${entry.name}: ${entry.detail}${entry.fix && entry.status !== 'ok' ? `\n      fix: ${entry.fix}` : ''}`).join('\n');
-  }).catch(() => {
-    $('environment-text').textContent = 'environment check failed';
-  });
-  const jobs = await api('/api/jobs');
-  const live = jobs.jobs.find((job) => job.status === 'running' || job.status === 'queued');
-  const last = jobs.jobs[0];
+  const { jobs } = await api('/api/jobs');
+  const live = jobs.find((job) => job.status === 'running' || job.status === 'queued');
+  const last = jobs[0];
   if (live) watch(live);
-  else if (last?.status === 'failed' && memory.getItem('foundry3d.dismissed') !== last.id) alertJob(last);
+  else if (last?.status === 'failed' && memory.getItem('foundry3d.dismissed') !== last.id) {
+    say(SAY.failed, true);
+    $('alert-close').dataset.job = last.id;
+  }
 }
 
-$('tab-prompt').addEventListener('click', () => setSource('prompt'));
-$('tab-image').addEventListener('click', () => setSource('image'));
-$('tris').addEventListener('input', () => { $('tris-out').textContent = Number($('tris').value).toLocaleString(); });
 $('create').addEventListener('submit', submit);
-$('drop').addEventListener('click', () => $('file').click());
-$('drop').addEventListener('keydown', (event) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); $('file').click(); } });
+$('create').addEventListener('animationend', () => $('create').classList.remove('nudge'));
+$('prompt').addEventListener('input', growPrompt);
+$('prompt').addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  $('create').requestSubmit();
+});
+$('image-pick').addEventListener('click', () => $('file').click());
 $('file').addEventListener('change', () => takeFile($('file').files[0]));
-for (const kind of ['dragenter', 'dragover']) $('drop').addEventListener(kind, (event) => { event.preventDefault(); $('drop').classList.add('over'); });
-for (const kind of ['dragleave', 'drop']) $('drop').addEventListener(kind, (event) => { event.preventDefault(); $('drop').classList.remove('over'); });
-$('drop').addEventListener('drop', (event) => takeFile(event.dataTransfer.files[0]));
-$('lightbox-close').addEventListener('click', () => { $('lightbox').hidden = true; });
-$('lightbox').addEventListener('click', (event) => { if (event.target === $('lightbox')) $('lightbox').hidden = true; });
-window.addEventListener('keydown', (event) => { if (event.key === 'Escape') $('lightbox').hidden = true; });
-toggle('tool-spin', (on) => viewer?.setSpin(on));
-toggle('tool-wire', (on) => viewer?.setWireframe(on));
-toggle('tool-grid', (on) => viewer?.setGrid(on));
-toggle('tool-box', (on) => { viewer?.setBounds(on); $('overlay').hidden = !on; });
-$('tool-replay').addEventListener('click', () => replay().catch((problem) => status.errors.push(String(problem.message || problem))));
-$('tool-light').addEventListener('change', () => viewer?.setLighting($('tool-light').value));
+$('image-clear').addEventListener('click', clearImage);
+for (const kind of ['dragenter', 'dragover']) {
+  $('create').addEventListener(kind, (event) => {
+    if (!event.dataTransfer?.types?.includes('Files')) return;
+    event.preventDefault();
+    $('create').classList.add('over');
+  });
+}
+$('create').addEventListener('dragleave', (event) => {
+  if (!$('create').contains(event.relatedTarget)) $('create').classList.remove('over');
+});
+$('create').addEventListener('drop', (event) => {
+  event.preventDefault();
+  $('create').classList.remove('over');
+  if (!state.job) takeFile(event.dataTransfer?.files?.[0]);
+});
+for (const kind of ['dragover', 'drop']) window.addEventListener(kind, (event) => event.preventDefault());
+
+$('material-input').addEventListener('focus', openMenu);
+$('material-input').addEventListener('click', openMenu);
+$('material-input').addEventListener('input', () => {
+  state.highlight = -1;
+  paintSwatch();
+  remember();
+  openMenu();
+});
+$('material-input').addEventListener('keydown', materialKeys);
+$('material-input').addEventListener('blur', closeMenu);
+$('material-toggle').addEventListener('mousedown', (event) => event.preventDefault());
+$('material-toggle').addEventListener('click', () => {
+  if (menuOpen()) return closeMenu();
+  $('material-input').focus();
+  openMenu();
+});
+document.addEventListener('pointerdown', (event) => {
+  if (menuOpen() && !$('material-box').contains(event.target)) closeMenu();
+});
+
+$('alert-close').addEventListener('click', () => {
+  if ($('alert-close').dataset.job) memory.setItem('foundry3d.dismissed', $('alert-close').dataset.job);
+  delete $('alert-close').dataset.job;
+  say(null);
+});
 
 start().catch((problem) => {
-  status.errors.push(String(problem.message || problem));
-  $('form-note').textContent = String(problem.message || problem);
+  note(problem);
+  say(problem.code === 0 ? SAY.offline : SAY.load, true);
 });

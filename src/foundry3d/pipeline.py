@@ -5,7 +5,7 @@ import json
 import re
 import shutil
 import time
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 
 from .comfy import ComfySession
@@ -30,6 +30,7 @@ class GenerateOptions:
     out_dir: str | None = None
     tris: int = 15000
     material: str = 'native'
+    material_prompt: str | None = None
     plinth: str = 'none'
     plinth_height: float = 0.05
     plinth_color: str | None = None
@@ -62,6 +63,8 @@ class GenerateOptions:
 
     def request_key(self) -> str:
         body = {k: v for k, v in asdict(self).items() if k not in ('out_dir', 'name', 'force', 'strict')}
+        if not self.material_prompt:
+            body.pop('material_prompt')
         if self.image:
             body['image'] = hashlib.sha1(Path(self.image).read_bytes()).hexdigest()
         return hashlib.sha1(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
@@ -137,6 +140,14 @@ class AssetResult:
 def slug(text: str) -> str:
     words = re.findall(r'[a-z0-9]+', text.lower())[:SLUG_WORDS]
     return '-'.join(words)[:48] or 'asset'
+
+
+def described(options: GenerateOptions) -> str:
+    if not options.material_prompt:
+        return options.prompt
+    if options.raw_prompt:
+        return f'{options.prompt.strip()}, {options.material_prompt}'
+    return f"{options.prompt.strip().rstrip('.')}, made of {options.material_prompt}"
 
 
 def asset_folder(root: Path, name: str, key: str, fixed: bool) -> Path:
@@ -289,6 +300,9 @@ class Foundry:
         options = options or GenerateOptions(prompt=prompt, image=str(image) if image else None, **settings)
         if bool(options.prompt) == bool(options.image):
             raise ValueError('give exactly one of a text prompt or an image path')
+        options = replace(options, material_prompt=(options.material_prompt or '').strip() or None)
+        if options.image and options.material_prompt:
+            raise ValueError('pick a material preset when starting from an image')
         finish = options.finish_settings()
         shape = options.shape_settings()
         if options.image and not Path(options.image).is_file():
@@ -317,7 +331,7 @@ class Foundry:
         try:
             if options.prompt:
                 tracker.enter('reference')
-                picture = prompt_to_image(self.session.get, self.config.cache_dir, options.prompt, options.negative_prompt, options.seed, options.aspect, options.guidance, options.raw_prompt, options.force)
+                picture = prompt_to_image(self.session.get, self.config.cache_dir, described(options), options.negative_prompt, options.seed, options.aspect, options.guidance, options.raw_prompt, options.force)
                 tracker.leave('cached' if picture.cached else 'done')
                 source_image = picture.path
             else:

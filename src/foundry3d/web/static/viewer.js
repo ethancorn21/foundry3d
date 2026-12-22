@@ -3,12 +3,9 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
-export const LIGHTING = {
-  studio: { label: 'Studio', environment: 1.0, key: 2.2, keyAt: [3, 5, 4], fill: 0.5, exposure: 1.0, tint: 0xffffff },
-  daylight: { label: 'Daylight', environment: 0.7, key: 3.4, keyAt: [-4, 7, 2], fill: 0.25, exposure: 1.05, tint: 0xfff2dc },
-  rim: { label: 'Rim', environment: 0.25, key: 3.8, keyAt: [-3, 3, -5], fill: 0.9, exposure: 1.1, tint: 0xdfe8ff },
-  flat: { label: 'Flat (albedo check)', environment: 1.6, key: 0.0, keyAt: [0, 5, 0], fill: 0.0, exposure: 1.0, tint: 0xffffff },
-};
+const LIGHT = { environment: 1.0, key: 2.2, keyAt: [3, 5, 4], fill: 0.5, exposure: 1.0 };
+const GRID = { lines: 40, centre: 0x323742, cells: 0x1e222a, opacity: 0.26 };
+const LIFT = 0.14;
 
 export class Viewer {
   constructor(canvas) {
@@ -16,6 +13,7 @@ export class Viewer {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true, preserveDrawingBuffer: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = LIGHT.exposure;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.localClippingEnabled = true;
     this.clock = new THREE.Clock();
@@ -27,23 +25,19 @@ export class Viewer {
     this.controls.enableDamping = true;
     this.controls.autoRotate = true;
     this.controls.autoRotateSpeed = 1.2;
+    this.controls.addEventListener('start', () => { this.controls.autoRotate = false; });
     const pmrem = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-    this.key = new THREE.DirectionalLight(0xffffff, 2.2);
-    this.fill = new THREE.HemisphereLight(0xffffff, 0x30343c, 0.5);
+    this.scene.environmentIntensity = LIGHT.environment;
+    this.key = new THREE.DirectionalLight(0xffffff, LIGHT.key);
+    this.fill = new THREE.HemisphereLight(0xffffff, 0x30343c, LIGHT.fill);
     this.scene.add(this.key, this.fill);
-    this.grid = new THREE.GridHelper(4, 40, 0x4a505c, 0x2a2f37);
-    this.grid.material.transparent = true;
-    this.grid.material.opacity = 0.75;
-    this.scene.add(this.grid);
-    this.box = null;
+    this.grid = null;
     this.model = null;
-    this.wire = false;
-    this.bounded = false;
     this.loader = new GLTFLoader();
     this.ready = false;
     this.failure = null;
-    this.setLighting('studio');
+    this.ground(1);
     new ResizeObserver(() => this.resize()).observe(canvas.parentElement);
     this.resize();
     this.renderer.setAnimationLoop(() => this.frame());
@@ -64,70 +58,44 @@ export class Viewer {
     this.renderer.render(this.scene, this.camera);
   }
 
-  setLighting(name) {
-    this.lighting = LIGHTING[name] ? name : 'studio';
-    const look = LIGHTING[this.lighting];
-    const reach = this.reach || 1;
-    this.scene.environmentIntensity = look.environment;
-    this.key.intensity = look.key;
-    this.key.color.set(look.tint);
-    this.key.position.set(...look.keyAt.map((value) => value * reach));
-    this.fill.intensity = look.fill;
-    this.renderer.toneMappingExposure = look.exposure;
-  }
-
-  setSpin(on) { this.controls.autoRotate = on; }
-
-  setGrid(on) { this.grid.visible = on; }
-
-  setBounds(on) {
-    this.bounded = on;
-    if (this.box) this.box.visible = on;
-  }
-
-  setWireframe(on) {
-    this.wire = on;
-    if (!this.model) return;
-    this.model.traverse((node) => {
-      if (node.isMesh) for (const material of [].concat(node.material)) material.wireframe = on;
-    });
-  }
+  spin() { this.controls.autoRotate = true; }
 
   clear() {
-    for (const thing of [this.model, this.box]) {
-      if (!thing) continue;
-      this.scene.remove(thing);
-      thing.traverse?.((node) => {
-        node.geometry?.dispose();
-        for (const material of [].concat(node.material || [])) {
-          for (const value of Object.values(material)) if (value?.isTexture) value.dispose();
-          material.dispose();
-        }
-      });
-    }
-    this.model = this.box = null;
+    if (!this.model) return;
+    this.scene.remove(this.model);
+    this.model.traverse((node) => {
+      node.geometry?.dispose();
+      for (const material of [].concat(node.material || [])) {
+        for (const value of Object.values(material)) if (value?.isTexture) value.dispose();
+        material.dispose();
+      }
+    });
+    this.model = null;
   }
 
   ground(reach) {
     const step = 10 ** Math.floor(Math.log10(reach));
-    const shown = this.grid.visible;
-    this.scene.remove(this.grid);
-    this.grid.geometry.dispose();
-    this.grid.material.dispose();
-    this.grid = new THREE.GridHelper(step * 40, 40, 0x4a505c, 0x2a2f37);
+    if (this.grid) {
+      this.scene.remove(this.grid);
+      this.grid.geometry.dispose();
+      this.grid.material.dispose();
+    }
+    this.grid = new THREE.GridHelper(step * GRID.lines, GRID.lines, GRID.centre, GRID.cells);
     this.grid.material.transparent = true;
-    this.grid.material.opacity = 0.75;
-    this.grid.visible = shown;
+    this.grid.material.opacity = GRID.opacity;
+    this.grid.material.depthWrite = false;
     this.scene.add(this.grid);
     this.reach = reach;
-    this.setLighting(this.lighting);
+    this.key.position.set(...LIGHT.keyAt.map((value) => value * reach));
   }
 
   frameOn(centre, reach, keep = 0) {
     const distance = reach / Math.sin(THREE.MathUtils.degToRad(this.camera.fov / 2)) * 1.15;
     const toward = keep ? this.camera.position.clone().sub(this.controls.target).normalize() : new THREE.Vector3(0.55, 0.32, 0.77).normalize();
-    this.controls.target.copy(centre);
-    this.camera.position.copy(centre).add(toward.multiplyScalar(distance));
+    const aim = centre.clone();
+    aim.y -= reach * LIFT;
+    this.controls.target.copy(aim);
+    this.camera.position.copy(aim).add(toward.multiplyScalar(distance));
     this.camera.near = distance / 100;
     this.camera.far = distance * 100;
     this.camera.updateProjectionMatrix();
@@ -151,12 +119,9 @@ export class Viewer {
     const bounds = new THREE.Box3().setFromObject(model);
     const size = bounds.getSize(new THREE.Vector3());
     const reach = Math.max(size.length() / 2, 1e-4);
-    this.box = new THREE.Box3Helper(bounds, 0xe8a04c);
-    this.box.visible = this.bounded;
-    this.scene.add(this.box);
     if (frame) this.frameOn(bounds.getCenter(new THREE.Vector3()), reach);
     else this.ground(reach);
-    this.setWireframe(this.wire);
+    this.spin();
     let triangles = 0;
     model.traverse((node) => {
       if (node.isMesh) triangles += (node.geometry.index ? node.geometry.index.count : node.geometry.attributes.position.count) / 3;
@@ -168,6 +133,7 @@ export class Viewer {
   async load(url) {
     this.ready = false;
     this.failure = null;
+    this.spin();
     try {
       const gltf = await this.loader.loadAsync(url);
       return this.adopt(gltf.scene, true);

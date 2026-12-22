@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import glob
+import json
 import os
+import re
 import shlex
 import shutil
 import sys
@@ -17,16 +19,29 @@ ENV_PREFIX = 'FOUNDRY3D_'
 CONFIG_NAME = 'foundry3d.toml'
 HOME_DIR = Path('~/.foundry3d')
 DEFAULT_PORT = 8198
-COMFY_CANDIDATES = ('~/.foundry3d/ComfyUI', '~/ComfyUI', '~/comfyui/ComfyUI', '~/comfyui', '~/comfy/ComfyUI', './ComfyUI')
+REMOTE_PORT = 7860
+COMFY_CANDIDATES = (
+    '~/.foundry3d/ComfyUI', '~/ComfyUI', '~/comfyui/ComfyUI', '~/comfyui', '~/comfy/ComfyUI', './ComfyUI',
+    '/opt/*/comfyui/ComfyUI', '/opt/comfyui/ComfyUI', '/opt/ComfyUI', '/opt/*/ComfyUI', '/srv/comfyui/ComfyUI',
+)
 BLENDER_CANDIDATES = (
     '~/.foundry3d/blender*/blender',
     '~/blender*/blender',
     '/opt/blender*/blender',
+    '/opt/*/blender*/blender',
+    '/opt/*/*/blender*/blender',
+    '/usr/local/blender*/blender',
     '/Applications/Blender.app/Contents/MacOS/Blender',
     'C:/Program Files/Blender Foundation/Blender*/blender.exe',
 )
 PYTHON_CANDIDATES = ('venv/bin/python', '.venv/bin/python', '../venv/bin/python', '../.venv/bin/python', 'venv/Scripts/python.exe', '../python_embeded/python.exe')
-SETTINGS = ('comfyui_dir', 'comfyui_python', 'comfy_url', 'comfy_port', 'blender', 'models_dir', 'cache_dir', 'output_dir', 'remote_cmd')
+SETTINGS = (
+    'comfyui_dir', 'comfyui_python', 'comfy_url', 'comfy_port', 'blender', 'models_dir', 'cache_dir', 'output_dir', 'remote_cmd',
+    'gpu', 'remote_host', 'remote_port', 'remote_dir', 'remote_bin', 'remote_url', 'remote_token',
+)
+REMOTE_KEYS = ('remote_host', 'remote_port', 'remote_dir', 'remote_bin', 'remote_url', 'remote_token')
+SECRET_KEYS = ('remote_token',)
+TRIMMED_KEYS = ('gpu', 'remote_host', 'remote_dir', 'remote_bin', 'remote_token')
 
 
 @dataclass(frozen=True)
@@ -40,11 +55,22 @@ class Config:
     cache_dir: Path = field(default_factory=lambda: HOME_DIR.expanduser() / 'cache')
     output_dir: Path = field(default_factory=lambda: HOME_DIR.expanduser() / 'assets')
     remote_cmd: tuple[str, ...] = ()
+    gpu: str | None = None
+    remote_host: str | None = None
+    remote_port: int = REMOTE_PORT
+    remote_dir: str | None = None
+    remote_bin: str | None = None
+    remote_url: str | None = None
+    remote_token: str | None = field(default=None, repr=False)
     sources: dict = field(default_factory=dict, compare=False)
 
     @property
     def remote_comfy(self) -> bool:
         return bool(self.comfy_url)
+
+    @property
+    def linked(self) -> str | None:
+        return 'ssh' if self.remote_host else 'url' if self.remote_url else None
 
     def describe(self) -> dict:
         report = {}
@@ -52,6 +78,8 @@ class Config:
             if item.name == 'sources':
                 continue
             value = getattr(self, item.name)
+            if item.name in SECRET_KEYS and value:
+                value = '***'
             report[item.name] = {
                 'value': ' '.join(value) if isinstance(value, tuple) else None if value is None else str(value),
                 'source': self.sources.get(item.name, 'default'),
@@ -69,12 +97,14 @@ class Config:
 def _coerce(key, value):
     if key in ('comfyui_dir', 'comfyui_python', 'blender', 'models_dir', 'cache_dir', 'output_dir'):
         return Path(os.path.abspath(Path(value).expanduser()))
-    if key == 'comfy_port':
+    if key in ('comfy_port', 'remote_port'):
         return int(value)
-    if key == 'comfy_url':
-        return str(value).rstrip('/')
+    if key in ('comfy_url', 'remote_url'):
+        return str(value).strip().rstrip('/')
     if key == 'remote_cmd':
         return tuple(shlex.split(value)) if isinstance(value, str) else tuple(value)
+    if key in TRIMMED_KEYS:
+        return str(value).strip() or None
     return value
 
 
@@ -104,11 +134,26 @@ def comfy_root(folder: Path) -> Path | None:
     return None
 
 
+def version_key(path: str) -> list:
+    return [(0, int(part), '') if part.isdigit() else (1, 0, part) for part in re.split(r'(\d+)', str(path))]
+
+
+def expand(pattern: str) -> list[str]:
+    expanded = os.path.expanduser(pattern)
+    if not glob.has_magic(expanded):
+        return [expanded]
+    return sorted(set(glob.glob(expanded)), key=version_key, reverse=True)
+
+
 def detect_comfyui() -> Path | None:
-    for candidate in COMFY_CANDIDATES:
-        found = comfy_root(Path(candidate).expanduser())
-        if found:
-            return found.resolve()
+    for pattern in COMFY_CANDIDATES:
+        for candidate in expand(pattern):
+            try:
+                found = comfy_root(Path(candidate))
+                if found:
+                    return found.resolve()
+            except OSError:
+                continue
     return None
 
 
@@ -127,10 +172,72 @@ def detect_blender() -> Path | None:
     if on_path:
         return Path(on_path)
     for pattern in BLENDER_CANDIDATES:
-        matches = sorted(glob.glob(os.path.expanduser(pattern)))
+        matches = [match for match in expand(pattern) if os.path.isfile(match)]
         if matches:
-            return Path(matches[-1])
+            return Path(matches[0])
     return None
+
+
+def default_config_path(env: dict | None = None) -> Path:
+    env = os.environ if env is None else env
+    named = env.get(f'{ENV_PREFIX}CONFIG')
+    return Path(named).expanduser() if named else HOME_DIR.expanduser() / CONFIG_NAME
+
+
+def toml_value(value) -> str:
+    if isinstance(value, bool):
+        return 'true' if value else 'false'
+    if isinstance(value, (int, float)):
+        return repr(value)
+    if isinstance(value, (list, tuple)):
+        return '[' + ', '.join(toml_value(item) for item in value) + ']'
+    return json.dumps(str(value))
+
+
+def toml_key(key: str) -> str:
+    return key if re.fullmatch(r'[A-Za-z0-9_-]+', key) else json.dumps(key)
+
+
+def toml_lines(table: dict) -> list[str]:
+    return [f'{toml_key(key)} = {toml_value(value)}' for key, value in table.items() if value is not None and not isinstance(value, dict)]
+
+
+def render_toml(settings: dict, others: dict | None = None) -> str:
+    lines = ['[foundry3d]', *toml_lines(settings)]
+    for name, table in (others or {}).items():
+        lines += ['', f'[{toml_key(name)}]', *toml_lines(table)]
+    return '\n'.join(lines) + '\n'
+
+
+def split_config_table(table: dict) -> tuple[dict, dict]:
+    nested = {key: value for key, value in table.items() if isinstance(value, dict)}
+    if 'foundry3d' in nested:
+        return dict(nested.pop('foundry3d')), nested
+    return {key: value for key, value in table.items() if not isinstance(value, dict)}, nested
+
+
+def write_config_file(updates: dict, path: Path | None = None, remove: tuple[str, ...] = ()) -> Path:
+    path = Path(path or default_config_path()).expanduser()
+    table = {}
+    if path.is_file():
+        with open(path, 'rb') as handle:
+            table = tomllib.load(handle)
+    settings, others = split_config_table(table)
+    for key in remove:
+        settings.pop(key, None)
+    for key, value in updates.items():
+        if value is not None:
+            settings[key] = str(value) if isinstance(value, Path) else list(value) if isinstance(value, tuple) else value
+    path.parent.mkdir(parents=True, exist_ok=True)
+    secret = any(settings.get(key) for key in SECRET_KEYS)
+    staging = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+    descriptor = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if secret else 0o644)
+    with os.fdopen(descriptor, 'w') as handle:
+        handle.write(render_toml(settings, others))
+    if secret:
+        os.chmod(staging, 0o600)
+    os.replace(staging, path)
+    return path
 
 
 def load_config(overrides: dict | None = None, env: dict | None = None, start: Path | None = None, detect: bool = True) -> Config:
@@ -146,6 +253,7 @@ def load_config(overrides: dict | None = None, env: dict | None = None, start: P
     for key, value in (overrides or {}).items():
         if value is not None and key in SETTINGS:
             values[key], sources[key] = _coerce(key, value), 'argument'
+    values = {key: value for key, value in values.items() if value is not None}
     if values.get('comfyui_dir'):
         values['comfyui_dir'] = comfy_root(values['comfyui_dir']) or values['comfyui_dir']
     if detect:

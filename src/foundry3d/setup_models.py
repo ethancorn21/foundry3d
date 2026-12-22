@@ -18,6 +18,7 @@ from .graphs import CHECKPOINTS, Checkpoint, cutout_graph, image_to_3d_graph, re
 
 CHUNK = 1 << 20
 TESTED_VRAM_GB, LEAST_VRAM_GB = 24, 16
+GPU_TIERS_GB = (23.0, 15.0)
 PACKAGES = ('numpy', 'PIL', 'scipy')
 
 
@@ -106,15 +107,32 @@ def local_gpus() -> list[dict] | None:
     if not shutil.which('nvidia-smi'):
         return None
     try:
-        run = subprocess.run(['nvidia-smi', '--query-gpu=name,memory.total,memory.free', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=30)
+        run = subprocess.run(['nvidia-smi', '--query-gpu=index,name,memory.total,memory.free', '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):
         return None
+    return parse_gpus(run.stdout)
+
+
+def parse_gpus(listing: str) -> list[dict]:
     cards = []
-    for line in run.stdout.strip().splitlines():
+    for line in listing.strip().splitlines():
         parts = [part.strip() for part in line.split(',')]
-        if len(parts) == 3 and parts[1].isdigit():
-            cards.append({'name': parts[0], 'total_gb': round(int(parts[1]) / 1024, 1), 'free_gb': round(int(parts[2]) / 1024, 1) if parts[2].isdigit() else None})
+        if len(parts) == 4 and parts[0].isdigit() and parts[2].isdigit():
+            cards.append({'index': int(parts[0]), 'name': parts[1], 'total_gb': round(int(parts[2]) / 1024, 1), 'free_gb': round(int(parts[3]) / 1024, 1) if parts[3].isdigit() else None})
     return cards
+
+
+def pick_best_gpu(cards: list[dict] | None) -> dict | None:
+    if not cards:
+        return None
+    eligible = next((chosen for floor in GPU_TIERS_GB if (chosen := [card for card in cards if (card.get('total_gb') or 0) >= floor])), list(cards))
+
+    def rank(item):
+        position, card = item
+        total = card.get('total_gb') or 0
+        free = card.get('free_gb')
+        return (total if free is None else free, total, -card.get('index', position))
+    return max(enumerate(eligible), key=rank)[1]
 
 
 def gpu_check(cards: list[dict] | None, where: str) -> dict:

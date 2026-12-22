@@ -41,6 +41,8 @@ def environment_options() -> argparse.ArgumentParser:
     group.add_argument('--models-dir', help="ComfyUI's models folder")
     group.add_argument('--cache-dir', help='where reference pictures and raw meshes are cached')
     group.add_argument('--remote-cmd', help='run this whole command through a wrapper on a GPU machine, for example "ssh gpu-box" or "srun --gres=gpu:1"')
+    group.add_argument('--gpu', help='GPU index to run on, or auto (default: the card with the most free memory)')
+    group.add_argument('--local', action='store_true', help='run on this machine even when a GPU machine is linked')
     return shared
 
 
@@ -99,6 +101,20 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument('--port', type=int, default=7860)
     serve.add_argument('--host', default='127.0.0.1')
     serve.add_argument('--out', help='asset library folder (default ~/.foundry3d/assets)')
+    serve.add_argument('--pair', action='store_true', help='let other machines on the LAN or tailnet link to this studio with a one-time pairing code')
+
+    link = commands.add_parser('link', help='link a GPU machine: an SSH host, or a URL with a pairing code')
+    link.add_argument('target', nargs='?', help='SSH host such as gpu-box or user@10.0.0.5, or with --code a URL such as http://10.0.0.5:7860')
+    link.add_argument('--code', help='pairing code printed by `foundry3d serve --pair` on the GPU machine')
+    link.add_argument('--port', type=int, default=7860, help='studio port on the GPU machine (default 7860)')
+    link.add_argument('--gpu', help='GPU index to use on the GPU machine (default: the card with the most free memory)')
+    link.add_argument('--sync', action='store_true', help='copy this checkout\'s src/ to the remote editable checkout and restart its studio')
+    link.add_argument('--restart', action='store_true', help='restart the studio on the GPU machine')
+    link.add_argument('--status', action='store_true', help='show the current link without changing it')
+    link.add_argument('--json', action='store_true')
+
+    unlink = commands.add_parser('unlink', help='forget the linked GPU machine and run on this one again')
+    unlink.add_argument('--json', action='store_true')
 
     commands.add_parser('mcp', parents=[shared], help='run the MCP server on stdio for AI agents')
 
@@ -108,7 +124,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def config_from(args) -> 'Config':
-    overrides = {key: getattr(args, key, None) for key in ('comfy_url', 'comfyui_dir', 'comfyui_python', 'blender', 'models_dir', 'cache_dir', 'remote_cmd')}
+    overrides = {key: getattr(args, key, None) for key in ('comfy_url', 'comfyui_dir', 'comfyui_python', 'blender', 'models_dir', 'cache_dir', 'remote_cmd', 'gpu')}
     if getattr(args, 'out', None) and args.command == 'serve':
         overrides['output_dir'] = args.out
     return load_config(overrides)
@@ -227,9 +243,20 @@ def command_setup(args, config) -> int:
     return 0
 
 
+def linked_doctor(config) -> dict:
+    from . import remote
+    from .setup_models import check
+    try:
+        report = remote.remote_get(config, '/api/environment')
+    except FoundryError as problem:
+        return {'ok': False, 'checks': [check('link', 'fail', str(problem), f'Pair again with `foundry3d link {config.remote_url} --code XXXX-XXXX`, or `foundry3d unlink`.')], 'linked': config.remote_url}
+    link = check('link', 'ok', f'paired with {config.remote_url}; the checks below ran there')
+    return {**report, 'checks': [link, *report.get('checks', [])], 'linked': config.remote_url}
+
+
 def command_doctor(args, config) -> int:
     from .setup_models import doctor
-    report = doctor(config, args.deep)
+    report = linked_doctor(config) if config.remote_url and not args.local and not args.comfy_url else doctor(config, args.deep)
     if args.json:
         emit(report)
         return 0 if report['ok'] else 1
@@ -239,6 +266,103 @@ def command_doctor(args, config) -> int:
             print(f"  {'':<16}fix: {entry['fix']}")
     print(paint('ready' if report['ok'] else 'not ready', 'ok' if report['ok'] else 'fail', sys.stdout))
     return 0 if report['ok'] else 1
+
+
+def describe_gpu(card: dict | None) -> str:
+    if not card:
+        return 'none found'
+    free = f", {card['free_gb']} GB free" if card.get('free_gb') is not None else ''
+    return f"{card.get('index', '?')}: {card['name']} {card['total_gb']} GB{free}"
+
+
+def print_status(report: dict):
+    if report['linked'] == 'ssh':
+        print(f"linked     {report['remote_host']} over SSH (studio port {report['remote_port']})")
+        print(f"remote     {report['remote_bin'] or 'foundry3d'}")
+    elif report['linked'] == 'url':
+        print(f"linked     {report['remote_url']} ({'reachable' if report.get('reachable') else 'not answering'})")
+    else:
+        print('linked     nothing; foundry3d runs on this machine')
+    print(f"config     {report['config_file'] or report['link_file']}")
+    if report['shadowed']:
+        print(paint(f"  ! {report['config_file']} is read before {report['link_file']}, where links are saved", 'warn', sys.stdout))
+    if report['local_studio']:
+        print('studio     http://127.0.0.1:7860 is live')
+
+
+def print_link(result: dict):
+    from .config import find_config_file
+    if result['linked'] == 'url':
+        print(f"linked     {result['url']}" + (f" ({result['hostname']})" if result.get('hostname') else ''))
+        if result.get('gpu'):
+            print(f"gpu        {result['gpu']}")
+    else:
+        probe, server = result['probe'], result['server']
+        cards = {str(card.get('index')): card for card in probe.get('gpus') or []}
+        card = cards.get(str(server.get('gpu'))) if server.get('gpu') is not None else probe.get('best_gpu')
+        print(f"linked     {result['host']} ({probe.get('hostname')}) over SSH")
+        print(f"gpu        {describe_gpu(card)}")
+        print(f"remote     {probe.get('foundry3d_bin')} ({probe.get('foundry3d_version') or 'unknown version'})")
+        state = 'already running' if not server['started'] else f"started ({server.get('mode') or 'background'})"
+        print(f"studio     {state} on {result['host']}:{result['port']}")
+    print(f"config     {result['config']}")
+    active = find_config_file()
+    if active and Path(active).resolve() != Path(result['config']).resolve():
+        print(paint(f'  ! {active} is read first and may override this link', 'warn', sys.stdout))
+    print('next       foundry3d serve    (studio at http://127.0.0.1:7860, running on the GPU machine)')
+
+
+def command_link(args) -> int:
+    from . import remote
+    if args.status:
+        report = remote.link_status(load_config(detect=False))
+        if args.json:
+            emit({'ok': True, **report})
+        else:
+            print_status(report)
+        return 0
+    if not args.target:
+        raise FoundryError('give an SSH host (foundry3d link gpu-box) or a URL with --code, or ask for --status')
+    if args.code:
+        result = remote.link_url(args.target, args.code, port=args.port)
+    elif '://' in args.target:
+        raise FoundryError(f'linking {args.target} needs the pairing code printed by `foundry3d serve --pair` there: foundry3d link {args.target} --code XXXX-XXXX')
+    else:
+        result = remote.link_ssh(args.target, args.port, args.gpu, args.sync, args.restart, log=None if args.json else (lambda text: say(f'  {text}')))
+    if args.json:
+        emit({'ok': True, **result})
+    else:
+        print_link(result)
+    return 0
+
+
+def command_unlink(args) -> int:
+    from . import remote
+    path = remote.unlink()
+    if args.json:
+        emit({'ok': True, 'config': str(path)})
+    else:
+        print(f'unlinked   foundry3d runs on this machine again ({path})')
+    return 0
+
+
+def command_serve(args, config) -> int:
+    from . import remote
+    local = args.local or args.pair or bool(args.comfy_url) or bool(os.environ.get(REMOTE_CHILD))
+    if not local and config.remote_host:
+        return remote.serve_via_ssh(config, args.host, args.port)
+    if not local and config.remote_url:
+        return remote.serve_via_proxy(config, args.host, args.port)
+    if not config.comfy_url:
+        from .setup_models import local_gpus
+        if not local_gpus():
+            say('tip: no local GPU found; link a GPU machine with `foundry3d link <ssh-host>`')
+    from .web.server import serve
+    return serve(config, args.host, args.port, pair=args.pair)
+
+
+def forwards_over_ssh(args, config) -> bool:
+    return bool(config.remote_host) and not config.remote_cmd and not os.environ.get(REMOTE_CHILD) and not args.local and not args.comfy_url and args.command in ('generate', 'setup', 'doctor')
 
 
 def command_materials(args) -> int:
@@ -262,9 +386,18 @@ def main(argv: list[str] | None = None) -> int:
             return command_inspect(args)
         if args.command == 'materials':
             return command_materials(args)
+        if args.command == 'link':
+            return command_link(args)
+        if args.command == 'unlink':
+            return command_unlink(args)
         config = config_from(args)
         if config.remote_cmd and not os.environ.get(REMOTE_CHILD) and args.command in ('generate', 'setup', 'doctor'):
             return run_remote(config, argv)
+        if forwards_over_ssh(args, config):
+            from . import remote
+            if args.command == 'generate':
+                return remote.generate_over_ssh(config, argv, quiet=args.json)
+            return remote.run_over_ssh(config, argv)
         if args.command == 'generate':
             return command_generate(args, config)
         if args.command == 'setup':
@@ -272,8 +405,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == 'doctor':
             return command_doctor(args, config)
         if args.command == 'serve':
-            from .web.server import serve
-            return serve(config, args.host, args.port)
+            return command_serve(args, config)
         if args.command == 'mcp':
             from .mcp_server import serve_stdio
             return serve_stdio(config)

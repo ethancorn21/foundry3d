@@ -233,6 +233,23 @@ class ManagedComfy:
             return '\n'.join((self.work / 'comfy.log').read_text(errors='replace').splitlines()[-lines:])
         return ''
 
+    def environment(self) -> dict:
+        from .setup_models import local_gpus, pick_best_gpu
+        env = os.environ.copy()
+        chosen = str(self.config.gpu or '').strip()
+        if chosen and chosen.lower() != 'auto':
+            env['CUDA_VISIBLE_DEVICES'] = chosen
+            env.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
+            self.log(f'using GPU {chosen}')
+        elif 'CUDA_VISIBLE_DEVICES' not in env:
+            cards = local_gpus() or []
+            best = pick_best_gpu(cards)
+            if len(cards) > 1 and best and 'index' in best:
+                env['CUDA_VISIBLE_DEVICES'] = str(best['index'])
+                env.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
+                self.log(f"using GPU {best['index']} ({best['name']}, {best['free_gb']} GB free)")
+        return env
+
     def start(self) -> ComfyClient:
         for sub in ('output', 'temp', 'user', 'input'):
             (self.work / sub).mkdir(parents=True, exist_ok=True)
@@ -245,9 +262,10 @@ class ManagedComfy:
         extras = self.work / 'foundry3d_paths.yaml'
         extras.write_text(f'foundry3d:\n  custom_nodes: {json.dumps(str(NODE_PACK))}\n')
         command += ['--extra-model-paths-config', str(extras)]
+        env = self.environment()
         self.log(f'starting ComfyUI on port {self.config.comfy_port}')
         with open(self.work / 'comfy.log', 'w') as log:
-            self.proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=str(self.config.comfyui_dir))
+            self.proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, cwd=str(self.config.comfyui_dir), env=env)
         for _ in range(START_TIMEOUT):
             time.sleep(1)
             failure = self.failure()

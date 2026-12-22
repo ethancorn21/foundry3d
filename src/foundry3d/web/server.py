@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
+import http.cookies
 import json
 import mimetypes
+import os
 import queue
 import re
+import secrets
+import socket
 import sys
 import threading
 import time
@@ -15,14 +20,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .. import materials
-from ..config import Config
+from ..config import HOME_DIR, Config
 from ..errors import FoundryError
 from ..graphs import ASPECTS
 from ..graphs import STAGE_KEYS
 from ..finish_mesh import open_edges_of
 from ..pipeline import MANIFEST, OPTION_NAMES, AssetResult, Foundry, stage_table
 from ..previews import BUILD_LABEL, BUILD_STAGE, BUILD_STEPS
-from ..setup_models import doctor
+from ..setup_models import doctor, local_gpus, pick_best_gpu
 
 STATIC = Path(__file__).parent / 'static'
 UPLOAD_LIMIT = 40 * 2 ** 20
@@ -32,6 +37,12 @@ HEARTBEAT = 15.0
 FINISHED = ('done', 'failed')
 WEB_OPTIONS = tuple(name for name in OPTION_NAMES if name not in ('prompt', 'image', 'out_dir', 'strict'))
 SAFE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+PAIR_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+PAIR_LENGTH = 8
+PAIR_LIFETIME = 600.0
+PAIR_ATTEMPTS = 10
+TOKEN_COOKIE = 'foundry3d_token'
+TOKEN_FILE = 'server_token'
 mimetypes.add_type('model/gltf-binary', '.glb')
 mimetypes.add_type('text/javascript', '.js')
 
@@ -125,6 +136,12 @@ class Studio:
         options = {key: value for key, value in (body.get('options') or {}).items() if key in WEB_OPTIONS and value not in (None, '')}
         if options.get('material'):
             options['material'] = materials.resolve_material(str(options['material'])).name
+        if 'material_prompt' in options:
+            options['material_prompt'] = str(options['material_prompt']).strip()
+            if not options['material_prompt']:
+                options.pop('material_prompt')
+        if upload and options.get('material_prompt'):
+            raise ValueError('pick a material preset when starting from an image')
         request = {'prompt': prompt or None, 'image': str(self.save_upload(upload)) if upload else None, **options}
         job = {
             'id': uuid.uuid4().hex[:12], 'status': 'queued', 'created': time.time(), 'label': prompt or Path(request['image']).name,
@@ -220,21 +237,135 @@ class Studio:
         }
 
 
-def make_handler(studio: Studio):
+def default_token_path() -> Path:
+    return HOME_DIR.expanduser() / TOKEN_FILE
+
+
+def stored_token(path: Path) -> str:
+    try:
+        saved = path.read_text().strip()
+        if saved:
+            return saved
+    except OSError:
+        pass
+    token = secrets.token_urlsafe(32)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, 'w') as handle:
+        handle.write(token + '\n')
+    os.chmod(path, 0o600)
+    return token
+
+
+def plain_code(code: str) -> str:
+    return re.sub(r'[\s-]+', '', str(code or '')).upper()
+
+
+def shown_code(code: str) -> str:
+    return f'{code[:4]}-{code[4:]}'
+
+
+class PairingGate:
+    def __init__(self, token: str | None = None, token_path: Path | None = None, lifetime: float = PAIR_LIFETIME, clock=time.monotonic):
+        self.token = token or stored_token(Path(token_path or default_token_path()))
+        self.lifetime, self.clock = lifetime, clock
+        self.failures = 0
+        self.lock = threading.Lock()
+        self.secret, self.expires = None, 0.0
+        self.renew()
+
+    def renew(self) -> str:
+        with self.lock:
+            self.secret = ''.join(secrets.choice(PAIR_ALPHABET) for _ in range(PAIR_LENGTH))
+            self.expires = self.clock() + self.lifetime
+            return shown_code(self.secret)
+
+    @property
+    def code(self) -> str | None:
+        return shown_code(self.secret) if self.secret else None
+
+    def claim(self, code: str) -> str | None:
+        offered = plain_code(code).encode()
+        with self.lock:
+            if not self.secret or self.failures >= PAIR_ATTEMPTS or self.clock() > self.expires:
+                return None
+            if hmac.compare_digest(offered, self.secret.encode()):
+                self.secret = None
+                return self.token
+            self.failures += 1
+            return None
+
+    def authorized(self, headers) -> bool:
+        expected = self.token.encode()
+        bearer = str(headers.get('Authorization') or '')
+        if bearer[:7].lower() == 'bearer ' and hmac.compare_digest(bearer[7:].strip().encode(), expected):
+            return True
+        try:
+            jar = http.cookies.SimpleCookie(str(headers.get('Cookie') or ''))
+        except http.cookies.CookieError:
+            return False
+        morsel = jar.get(TOKEN_COOKIE)
+        return bool(morsel) and hmac.compare_digest(morsel.value.encode(), expected)
+
+
+def gpu_label() -> str | None:
+    best = pick_best_gpu(local_gpus())
+    return f"{best['name']} ({best['total_gb']} GB)" if best else None
+
+
+def lan_address() -> str:
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(('8.8.8.8', 80))
+        return probe.getsockname()[0]
+    except OSError:
+        return socket.gethostname()
+    finally:
+        probe.close()
+
+
+def make_handler(studio: Studio, gate: PairingGate | None = None):
     class Handler(BaseHTTPRequestHandler):
         server_version = 'foundry3d'
 
         def log_message(self, pattern, *args):
             return
 
-        def send_json(self, payload, status=200):
+        def send_json(self, payload, status=200, cookie: str | None = None):
             body = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-store')
+            if cookie:
+                self.send_header('Set-Cookie', f'{TOKEN_COOKIE}={cookie}; HttpOnly; SameSite=Lax; Path=/')
             self.end_headers()
             self.wfile.write(body)
+
+        def refused(self) -> bool:
+            if gate is None or gate.authorized(self.headers):
+                return False
+            self.send_json({'error': 'authentication required'}, 401)
+            return True
+
+        def read_body(self) -> dict:
+            length = int(self.headers.get('Content-Length') or 0)
+            if not 0 < length <= UPLOAD_LIMIT * 2:
+                raise ValueError('the request is empty or too large')
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError('the request must be a JSON object')
+            return body
+
+        def pair(self):
+            try:
+                code = str(self.read_body().get('code') or '')
+            except (ValueError, TypeError):
+                code = ''
+            token = gate.claim(code) if code else None
+            if not token:
+                return self.send_json({'error': 'invalid or expired pairing code'}, 403)
+            return self.send_json({'token': token, 'hostname': socket.gethostname(), 'gpu': gpu_label()}, 200, cookie=token)
 
         def send_file(self, path: Path, root: Path, cache: str = 'no-cache'):
             try:
@@ -285,7 +416,27 @@ def make_handler(studio: Studio):
         def do_HEAD(self):
             self.do_GET()
 
+        def pair_browser(self) -> bool:
+            if gate is None or self.command != 'GET':
+                return False
+            parsed = urllib.parse.urlparse(self.path)
+            offered = urllib.parse.parse_qs(parsed.query).get('pair')
+            if parsed.path != '/' or not offered:
+                return False
+            token = gate.claim(offered[0])
+            if not token:
+                self.send_json({'error': 'invalid or expired pairing code'}, 403)
+                return True
+            self.send_response(303)
+            self.send_header('Location', '/')
+            self.send_header('Set-Cookie', f'{TOKEN_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return True
+
         def do_GET(self):
+            if self.pair_browser() or self.refused():
+                return
             route = urllib.parse.unquote(urllib.parse.urlparse(self.path).path)
             if route == '/':
                 return self.send_file(STATIC / 'index.html', STATIC)
@@ -322,33 +473,50 @@ def make_handler(studio: Studio):
             origin = self.headers.get('Origin')
             if origin and urllib.parse.urlparse(origin).netloc != self.headers.get('Host'):
                 return self.send_json({'error': 'cross-site requests are refused'}, 403)
+            if gate is not None and route == '/api/pair':
+                return self.pair()
+            if self.refused():
+                return
             if route != '/api/jobs':
                 return self.send_json({'error': 'not found'}, 404)
             try:
-                length = int(self.headers.get('Content-Length') or 0)
-                if not 0 < length <= UPLOAD_LIMIT * 2:
-                    raise ValueError('the request is empty or too large')
-                body = json.loads(self.rfile.read(length))
-                if not isinstance(body, dict):
-                    raise ValueError('the request must be a JSON object')
-                return self.send_json(studio.submit(body), 202)
+                return self.send_json(studio.submit(self.read_body()), 202)
             except (ValueError, TypeError) as problem:
                 return self.send_json({'error': str(problem)}, 400)
 
     return Handler
 
 
-def make_server(config: Config, host: str = '127.0.0.1', port: int = 7860, foundry_factory=None) -> tuple[ThreadingHTTPServer, Studio]:
+def make_server(config: Config, host: str = '127.0.0.1', port: int = 7860, foundry_factory=None, gate: PairingGate | None = None) -> tuple[ThreadingHTTPServer, Studio]:
     studio = Studio(config, foundry_factory)
-    server = ThreadingHTTPServer((host, port), make_handler(studio))
+    server = ThreadingHTTPServer((host, port), make_handler(studio, gate))
     server.daemon_threads = True
     return server, studio
 
 
-def serve(config: Config, host: str = '127.0.0.1', port: int = 7860) -> int:
+def pairing_banner(host: str, port: int, gate: PairingGate) -> str:
+    address = lan_address() if host in ('0.0.0.0', '', '::') else host
+    url = f'http://{address}:{port}'
+    minutes = int(gate.lifetime // 60)
+    return '\n'.join((
+        f'foundry3d  {url}',
+        f'pair code  {gate.code}  (valid {minutes}m)',
+        f'connect    foundry3d link {url} --code {gate.code}',
+        f'browser    {url}/?pair={gate.code}',
+    ))
+
+
+def serve(config: Config, host: str = '127.0.0.1', port: int = 7860, pair: bool = False, token: str | None = None) -> int:
     Path(config.output_dir).mkdir(parents=True, exist_ok=True)
-    server, studio = make_server(config, host, port)
-    print(f'foundry3d studio  http://{host}:{server.server_address[1]}', file=sys.stderr, flush=True)
+    gate = None
+    if pair:
+        gate = PairingGate(token=token)
+        host = '0.0.0.0' if host == '127.0.0.1' else host
+    server, studio = make_server(config, host, port, gate=gate)
+    if gate:
+        print(pairing_banner(host, server.server_address[1], gate), file=sys.stderr, flush=True)
+    else:
+        print(f'foundry3d studio  http://{host}:{server.server_address[1]}', file=sys.stderr, flush=True)
     print(f'asset library     {studio.library}', file=sys.stderr, flush=True)
     try:
         server.serve_forever()

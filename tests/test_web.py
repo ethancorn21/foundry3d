@@ -128,13 +128,39 @@ def test_failed_job_names_its_stage_and_leaves_no_folder(studio, broken):
     assert json.loads(fetch(studio + '/api/jobs')[2])['jobs'][0]['id'] == job['id']
 
 
-def test_the_page_can_show_a_warn_badge_and_a_failure_banner(studio):
+LEAKS = ('Native PBR', 'Triangle budget', 'Plinth', 'Contact sheet', 'Finishing log', 'Bounds + QA', 'QUALITY GATE', 'non-manifold', 'VRAM', 'albedo check', 'environment ready', 'Qwen-Image', 'BiRefNet', 'MoGe', 'DINOv3', 'Pixal3D', 'TRELLIS', 'Describe one object')
+
+
+def test_the_page_is_a_minimal_studio(studio):
     page = fetch(studio + '/')[2].decode()
     script = fetch(studio + '/static/app.js')[2].decode()
-    style = fetch(studio + '/static/style.css')[2].decode()
-    assert 'id="alert"' in page and 'id="alert-close"' in page and 'id="notice"' in page
-    assert 'alertJob(job)' in script and 'verdictOf(asset)' in script and 'window.alert' not in script
-    assert '.card .badge.warn' in style and '.alert' in style and 'var(--warn)' in style
+    for ident in ('canvas', 'prompt', 'material-input', 'material-menu', 'material-toggle', 'download', 'alert', 'alert-close', 'history', 'go', 'file', 'progress-bar'):
+        assert f'id="{ident}"' in page, ident
+    assert '<title>foundry3d</title>' in page and 'window.alert' not in script
+
+
+def test_the_page_never_talks_about_the_backend(studio):
+    for path in ('/', '/static/app.js', '/static/viewer.js', '/static/materialize.js', '/static/style.css'):
+        text = fetch(studio + path)[2].decode()
+        for leak in LEAKS:
+            assert leak.lower() not in text.lower(), (path, leak)
+
+
+def test_prompt_job_can_name_any_material(studio):
+    job = wait_for(studio, json.loads(fetch(studio + '/api/jobs', {'prompt': 'a carved dragon', 'options': {'material': 'native', 'material_prompt': ' frosted jade '}})[2])['id'])
+    assert job['status'] == 'done' and job['asset']['material'] == 'native'
+    settings = job['asset']['settings']
+    assert settings['material_prompt'] == 'frosted jade' and settings['material'] == 'native'
+    plain = wait_for(studio, json.loads(fetch(studio + '/api/jobs', {'prompt': 'a carved dragon', 'options': {'material_prompt': '  '}})[2])['id'])
+    assert plain['status'] == 'done' and plain['asset']['name'] != job['asset']['name'] and plain['asset']['settings']['material_prompt'] is None
+    assert len(json.loads(fetch(studio + '/api/assets')[2])['assets']) == 2
+
+
+def test_image_job_refuses_a_custom_material(studio, tmp_path):
+    data = 'data:image/png;base64,' + base64.b64encode(subject_picture(tmp_path / 'amphora.png').read_bytes()).decode()
+    status, _, body = fetch(studio + '/api/jobs', {'image': {'name': 'amphora.png', 'data': data}, 'options': {'material_prompt': 'frosted jade'}})
+    assert status == 400 and 'preset' in json.loads(body)['error']
+    assert fetch(studio + '/api/jobs', {'image': {'name': 'amphora.png', 'data': data}, 'options': {'material': 'bronze', 'material_prompt': ''}})[0] == 202
 
 
 def test_strict_cannot_be_switched_on_from_the_web_form(studio, torn):

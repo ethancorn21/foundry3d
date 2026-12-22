@@ -242,6 +242,7 @@ Everything is found through flags, environment variables or a `foundry3d.toml`; 
 | ComfyUI models folder | `--models-dir` | `FOUNDRY3D_MODELS_DIR` |
 | Cache (pictures, raw meshes) | `--cache-dir` | `FOUNDRY3D_CACHE_DIR` |
 | Wrapper for a remote run | `--remote-cmd` | `FOUNDRY3D_REMOTE_CMD` |
+| GPU index, or `auto` | `--gpu` | `FOUNDRY3D_GPU` |
 
 Order of precedence: flag, then environment, then `./foundry3d.toml` or `~/.foundry3d/foundry3d.toml`, then auto-detection (`~/ComfyUI`, `blender` on your `PATH`, and a few common locations). Defaults for caches and assets live under `~/.foundry3d/`.
 
@@ -251,7 +252,31 @@ comfyui_dir = "/srv/ComfyUI"
 blender = "/opt/blender-5.2/blender"
 ```
 
-Two ways to use a GPU that is not in the machine you are sitting at:
+### Link a GPU machine
+
+One command links your laptop to a GPU machine. After that `foundry3d serve` opens the studio at `http://127.0.0.1:7860` on the laptop while everything runs on the GPU machine. `generate`, `setup` and `doctor` run there too. You set no environment variables and open no tunnels by hand.
+
+Over SSH, when `ssh gpu-box` already logs in with a key:
+
+```bash
+foundry3d link gpu-box          # probe GPUs, ComfyUI, Blender, foundry3d; start the studio there
+foundry3d serve                 # tunnel to it: http://127.0.0.1:7860
+foundry3d generate "a brass lantern"   # runs on gpu-box, the asset is copied back
+```
+
+`link` picks the card with the most free memory, preferring 24 GB cards (`--gpu 2` picks one yourself). It starts the remote studio as a `systemd --user` unit, or with `nohup` when there is no user systemd, and leaves a studio that is already running alone (`--restart` restarts it). `--sync` copies this checkout's `src/` to an editable checkout on the far side first.
+
+By pairing code, over the LAN or a tailnet, with no SSH:
+
+```bash
+foundry3d serve --pair                                   # on the GPU machine: prints a code valid for 10 minutes
+foundry3d link http://10.0.0.5:7860 --code ABCD-EFGH     # on the laptop
+foundry3d serve                                          # local proxy: http://127.0.0.1:7860
+```
+
+A paired studio refuses every request without the token that pairing hands out. The token is kept in `~/.foundry3d/foundry3d.toml` with mode 0600. `foundry3d link --status` shows the current link. `foundry3d unlink` forgets it, and `--local` runs one command on this machine anyway.
+
+Two lower-level ways to use a GPU that is not in the machine you are sitting at:
 
 - **`--comfy-url http://gpu-box:8188`** sends stages 1 to 7 to a ComfyUI server over HTTP (pictures are uploaded, the mesh is downloaded) and runs stage 8 in your local Blender. Blender bakes on the CPU if you have no GPU locally; that is slower but works.
 - **`--remote-cmd "ssh gpu-box"`** re-runs the whole `foundry3d` command through a wrapper of your choice (`ssh host`, `srun --gres=gpu:1`, `docker exec box`). foundry3d must be installed on the far side, and the files land there.

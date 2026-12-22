@@ -118,6 +118,16 @@ def glb_factory(tmp_path):
     return make
 
 
+@pytest.fixture(autouse=True)
+def private_home(tmp_path, monkeypatch):
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(home))
+    for key in ('FOUNDRY3D_CONFIG', 'FOUNDRY3D_REMOTE_HOST', 'FOUNDRY3D_REMOTE_URL', 'FOUNDRY3D_REMOTE_TOKEN', 'FOUNDRY3D_REMOTE_CHILD', 'FOUNDRY3D_GPU', 'CUDA_VISIBLE_DEVICES'):
+        monkeypatch.delenv(key, raising=False)
+    return home
+
+
 @pytest.fixture
 def config(tmp_path):
     return Config(cache_dir=tmp_path / 'cache', output_dir=tmp_path / 'assets', blender=tmp_path / 'blender', sources={})

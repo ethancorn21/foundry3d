@@ -1,9 +1,9 @@
 import * as THREE from 'three';
 
-const ACCENT = 0xe8a04c;
+const ACCENT = 0x6b9eff;
 const CLAY = 0x978d81;
-const VOXEL_TINT = 0xb4621a;
-const VOXEL_GLOW = 0x7a3a08;
+const VOXEL_TINT = 0x4b78d6;
+const VOXEL_GLOW = 0x1d3a7a;
 const VOXEL_COVER = 0.82;
 const CARD_LIFT = 0.04;
 const CARD_ZOOM = 1.7;
