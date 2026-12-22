@@ -5,9 +5,11 @@ import hashlib
 import json
 import re
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -935,6 +937,48 @@ def generate_over_ssh(config: Config, argv: list[str], quiet: bool = False, runn
             output = output.replace(folder, str(destination / Path(folder).name))
         elif not quiet:
             print(f'could not copy the asset back ({(copied.stderr or "").strip()[-300:]}); it is on {config.remote_host} at {folder}', file=sys.stderr, flush=True)
+    sys.stdout.write(output)
+    sys.stdout.flush()
+    return done.returncode
+
+
+def swapped_target(words: list[str], target: str, replacement: str) -> list[str]:
+    swapped, done = [], False
+    for word in words:
+        swapped.append(replacement if not done and word == target else word)
+        done = done or word == target
+    return swapped
+
+
+def refine_over_ssh(config: Config, argv: list[str], target: str, folder: Path, destination: Path, quiet: bool = False, runner=None) -> int:
+    runner = runner or subprocess.run
+    folder, destination = Path(folder), Path(destination)
+    host = config.remote_host
+    key = hashlib.sha1(f'{folder.resolve()}:{time.time()}'.encode()).hexdigest()[:12]
+    staging = f'{REMOTE_HOME}/uploads/refine-{key}'
+    made = runner(['ssh', *SSH_OPTIONS, host, f'mkdir -p {staging} && cd {staging} && pwd'], capture_output=True, text=True, timeout=60)
+    if made.returncode != 0:
+        raise FoundryError(f'could not prepare a folder on {host}: {(made.stderr or "").strip()[-400:]}')
+    parent = (made.stdout or '').strip().splitlines()[-1] if (made.stdout or '').strip() else staging
+    sent = runner(['scp', '-rq', '-o', 'BatchMode=yes', str(folder), f'{host}:{parent}/'], capture_output=True, text=True)
+    if sent.returncode != 0:
+        raise FoundryError(f'could not copy {folder} to {host}: {(sent.stderr or "").strip()[-400:]}')
+    remote_in, remote_out = f'{parent}/{folder.name}', f'{parent}/refined'
+    words = without(argv, flags=('--local',), options=('--remote-cmd', '--out'))
+    words = [*swapped_target(words, str(target), remote_in), '--out', remote_out]
+    if not quiet:
+        print(f'running on {host}', file=sys.stderr, flush=True)
+    done = runner(forwarded_command(config, words), stdout=subprocess.PIPE, text=True)
+    output = done.stdout or ''
+    if done.returncode == 0:
+        with tempfile.TemporaryDirectory(prefix='foundry3d-refined-') as holder:
+            copied = runner(['scp', '-rq', '-o', 'BatchMode=yes', f'{host}:{remote_out}', holder], capture_output=True, text=True)
+            if copied.returncode == 0 and (Path(holder) / 'refined').is_dir():
+                shutil.copytree(Path(holder) / 'refined', destination, dirs_exist_ok=True)
+                output = output.replace(remote_out, str(destination)).replace(remote_in, str(folder))
+                runner(['ssh', *SSH_OPTIONS, host, f'rm -rf {shlex.quote(parent)}'], capture_output=True, text=True, timeout=60)
+            elif not quiet:
+                print(f'could not copy the refined asset back ({(copied.stderr or "").strip()[-300:]}); it is on {host} at {remote_out}', file=sys.stderr, flush=True)
     sys.stdout.write(output)
     sys.stdout.flush()
     return done.returncode

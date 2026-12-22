@@ -324,6 +324,18 @@
    "MOGE_GEOMETRY"
   ]
  },
+ "MoGeRender": {
+  "input": {
+   "optional": {},
+   "required": {
+    "moge_geometry": "MOGE_GEOMETRY",
+    "output": "COMBO"
+   }
+  },
+  "output": [
+   "IMAGE"
+  ]
+ },
  "MoGePointMapToMesh": {
   "input": {
    "optional": {},

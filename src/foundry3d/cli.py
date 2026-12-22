@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from . import materials
@@ -15,6 +16,7 @@ from .graphs import ASPECTS, STAGES
 from .prompt_to_image import DEFAULT_NEGATIVE
 
 REMOTE_CHILD = 'FOUNDRY3D_REMOTE_CHILD'
+FORWARDED = ('generate', 'setup', 'doctor', 'refine')
 MARKS = {'ok': '✓', 'warn': '!', 'fail': '✗', 'done': '✓', 'cached': '✓', 'skipped': '-', 'failed': '✗', 'running': '…'}
 TINTS = {'ok': 32, 'done': 32, 'cached': 36, 'warn': 33, 'skipped': 90, 'fail': 31, 'failed': 31, 'running': 34}
 
@@ -84,6 +86,18 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument('--force', action='store_true', help='ignore cached pictures, meshes and assets')
     generate.add_argument('--strict', action='store_true', help='fail (exit 2) unless the mesh is closed, grounded and within budget; by default a mesh that could not be fully closed is still finished and marked WARN')
     generate.add_argument('--json', action='store_true', help='print one JSON document on stdout and nothing else')
+
+    refine = commands.add_parser('refine', parents=[shared], help='sharpen the most detailed regions of an asset with close-up Qwen-Image passes and MoGe-2 normals')
+    refine.add_argument('target', help='asset folder, asset name in the output folder, asset.json or .glb file')
+    refine.add_argument('--out', help='write a refined copy into this folder and leave the original untouched (for A/B comparison)')
+    refine.add_argument('--zones', type=int, default=2, help='how many high-detail regions to refine, 1 to 4 (default 2)')
+    refine.add_argument('--resolution', type=int, default=1024, help='close-up render size in pixels (default 1024)')
+    refine.add_argument('--texture-res', type=int, choices=materials.TEXTURE_SIZES, help='upgrade the base colour and normal atlas to this size while projecting (default: keep)')
+    refine.add_argument('--prompt', help="what the object is (default: the asset's prompt, or its name)")
+    refine.add_argument('--normal-strength', type=float, default=0.0, help='how much synthesized surface detail enters the normal map, 0 to 1; 0 skips MoGe-2 (default 0.0)')
+    refine.add_argument('--seed', type=int, default=42)
+    refine.add_argument('--views', default='all', choices=VIEW_MODES, help='re-render all 7 angles and the sheet (default), one quarter thumbnail, or none')
+    refine.add_argument('--json', action='store_true', help='print one JSON document on stdout and nothing else')
 
     inspect = commands.add_parser('inspect', help='quality report for any .glb file')
     inspect.add_argument('glb')
@@ -195,6 +209,45 @@ def command_generate(args, config) -> int:
     print(f'report     {result.out_dir / (result.name + ".json")}')
     print(f"time       {result.timings.get('total', 0):.0f}s{' (cached)' if result.cached else ''}")
     return 0
+
+
+def command_refine(args, config) -> int:
+    from .refine import refine_asset
+    if not args.json:
+        say(f'foundry3d refine: {args.target}')
+    result = refine_asset(
+        config, args.target, zones=args.zones, resolution=args.resolution, texture_res=args.texture_res, prompt=args.prompt, normal_strength=args.normal_strength,
+        seed=args.seed, out_dir=args.out, views=args.views, on_log=(lambda text: None) if args.json else (lambda text: say(f'    {text}')),
+    )
+    if args.json:
+        emit({'ok': True, **result})
+        return 0
+    say()
+    for zone in result['zones']:
+        share = f"{100 * zone['scale_share']:.0f}% of the object" if zone.get('scale_share') else 'close-up'
+        say(paint(f"  {MARKS['done']} zone {zone['index']}: {zone['view']} view, {share}, {zone['texels']:,} texels{' + normals' if zone['normal'] else ''}", 'done', sys.stderr))
+    for problem in result['geometry_drift']:
+        say(paint(f'  ! geometry {problem}', 'warn', sys.stderr))
+    print(f"asset      {result['glb_path']}")
+    if result['preview_sheet']:
+        print(f"sheet      {result['preview_sheet']}")
+    print(f"textures   {result['texture_size']} px, {result['refined_texels']:,} texels refined")
+    if result['copied']:
+        print(f"original   {result['source_glb']}")
+    print(f"time       {result['timings'].get('total', 0):.0f}s")
+    return 0
+
+
+def refine_over_ssh(args, config, argv) -> int:
+    from . import remote
+    from .refine import resolve_target, staged
+    source = resolve_target(config, args.target)
+    destination = Path(args.out).expanduser().resolve() if args.out else source['folder']
+    if source['manifest']:
+        return remote.refine_over_ssh(config, argv, args.target, source['folder'], destination, quiet=args.json)
+    with tempfile.TemporaryDirectory(prefix='foundry3d-upload-') as holder:
+        packed = staged(source, Path(holder) / source['name'])
+        return remote.refine_over_ssh(config, argv, args.target, packed['folder'], destination, quiet=args.json)
 
 
 def command_inspect(args) -> int:
@@ -363,7 +416,7 @@ def command_serve(args, config) -> int:
 
 
 def forwards_over_ssh(args, config) -> bool:
-    return bool(config.remote_host) and not config.remote_cmd and not os.environ.get(REMOTE_CHILD) and not args.local and not args.comfy_url and args.command in ('generate', 'setup', 'doctor')
+    return bool(config.remote_host) and not config.remote_cmd and not os.environ.get(REMOTE_CHILD) and not args.local and not args.comfy_url and args.command in FORWARDED
 
 
 def command_materials(args) -> int:
@@ -392,15 +445,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == 'unlink':
             return command_unlink(args)
         config = config_from(args)
-        if config.remote_cmd and not os.environ.get(REMOTE_CHILD) and args.command in ('generate', 'setup', 'doctor'):
+        if config.remote_cmd and not os.environ.get(REMOTE_CHILD) and args.command in FORWARDED:
             return run_remote(config, argv)
         if forwards_over_ssh(args, config):
             from . import remote
             if args.command == 'generate':
                 return remote.generate_over_ssh(config, argv, quiet=args.json)
+            if args.command == 'refine':
+                return refine_over_ssh(args, config, argv)
             return remote.run_over_ssh(config, argv)
         if args.command == 'generate':
             return command_generate(args, config)
+        if args.command == 'refine':
+            return command_refine(args, config)
         if args.command == 'setup':
             return command_setup(args, config)
         if args.command == 'doctor':

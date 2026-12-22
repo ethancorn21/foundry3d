@@ -109,6 +109,34 @@ def text_to_image_graph(prompt: str, negative: str, seed: int, width: int, heigh
     }
 
 
+def detail_sharpen_graph(picture: str, prompt: str, negative: str, seed: int, resolution: int, prefix: str, guidance: float = 1.0) -> dict:
+    return {
+        'model': {'class_type': 'UNETLoader', 'inputs': {'unet_name': MODELS['image'], 'weight_dtype': 'default'}},
+        'cached': {'class_type': 'QwenImage21Cache', 'inputs': {'model': ['model', 0], 'device': 'auto', 'dtype': 'default'}},
+        'reader': {'class_type': 'CLIPLoader', 'inputs': {'clip_name': MODELS['image_text'], 'type': 'qwen_image', 'device': 'default'}},
+        'vae': {'class_type': 'VAELoader', 'inputs': {'vae_name': MODELS['image_vae']}},
+        'source': {'class_type': 'LoadImage', 'inputs': {'image': picture}},
+        'words': {'class_type': 'TextEncodeQwenImage21', 'inputs': {'clip': ['reader', 0], 'vae': ['vae', 0], 'prompt': prompt, 'negative_prompt': negative, 'resolution': resolution, 'images.image_1': ['source', 0]}},
+        'noise': {'class_type': 'RandomNoise', 'inputs': {'noise_seed': seed}},
+        'guider': {'class_type': 'CFGGuider', 'inputs': {'model': ['cached', 0], 'positive': ['words', 0], 'negative': ['words', 1], 'cfg': guidance}},
+        'stepper': {'class_type': 'KSamplerSelect', 'inputs': {'sampler_name': 'euler'}},
+        'schedule': {'class_type': 'ManualSigmas', 'inputs': {'sigmas': TURBO_SIGMAS}},
+        'sample': {'class_type': 'SamplerCustomAdvanced', 'inputs': {'noise': ['noise', 0], 'guider': ['guider', 0], 'sampler': ['stepper', 0], 'sigmas': ['schedule', 0], 'latent_image': ['words', 2]}},
+        'decoded': {'class_type': 'VAEDecode', 'inputs': {'samples': ['sample', 0], 'vae': ['vae', 0]}},
+        'save_sharp': {'class_type': 'SaveImage', 'inputs': {'images': ['decoded', 0], 'filename_prefix': prefix}},
+    }
+
+
+def normal_map_graph(picture: str, prefix: str) -> dict:
+    return {
+        'lens': {'class_type': 'LoadMoGeModel', 'inputs': {'model_name': MODELS['lens']}},
+        'source': {'class_type': 'LoadImage', 'inputs': {'image': picture}},
+        'depth': {'class_type': 'MoGeInference', 'inputs': {'moge_model': ['lens', 0], 'image': ['source', 0], 'resolution_level': 9, 'fov_x_degrees': 0.0, 'batch_size': 1, 'force_projection': False, 'apply_mask': False, 'refine_steps': 3}},
+        'normals': {'class_type': 'MoGeRender', 'inputs': {'moge_geometry': ['depth', 0], 'output': 'normal_opengl'}},
+        'save_normals': {'class_type': 'SaveImage', 'inputs': {'images': ['normals', 0], 'filename_prefix': prefix}},
+    }
+
+
 def cutout_graph(picture: str, prefix: str) -> dict:
     return {
         'cutout': {'class_type': 'LoadBackgroundRemovalModel', 'inputs': {'bg_removal_name': MODELS['cutout']}},
