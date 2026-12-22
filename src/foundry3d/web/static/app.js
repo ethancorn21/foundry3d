@@ -402,7 +402,7 @@ function running(job) {
 
 function feed(job) {
   if (!materializer || !state.watching) return;
-  if (!state.building && (job.previews.length || running(job))) {
+  if (!state.building && (job.status === 'queued' || job.previews.length || running(job))) {
     state.building = true;
     status.build = 'live';
     status.stages = [];
@@ -412,6 +412,7 @@ function feed(job) {
     $('download').hidden = true;
   }
   if (!state.building) return;
+  materializer.setScanning(job.status === 'queued' || job.status === 'running');
   for (const entry of job.previews.slice(state.fed)) materializer.step(entry);
   state.fed = job.previews.length;
 }

@@ -1,16 +1,49 @@
 import * as THREE from 'three';
 
 const ACCENT = 0x6b9eff;
+const ACCENT_BRIGHT = 0xa3c4ff;
 const CLAY = 0x978d81;
 const VOXEL_TINT = 0x4b78d6;
 const VOXEL_GLOW = 0x1d3a7a;
 const VOXEL_COVER = 0.82;
 const BREATH_SPEED = 2.4;
 const BREATH_DEPTH = 0.55;
+const SCAN_SPEED = 1.85;
+const SCAN_SPAN = 0.64;
+const SCAN_TRAIL = 0.14;
 const CARD_LIFT = 0.04;
 const CARD_ZOOM = 1.7;
 const SWEEP_KINDS = new Set(['clay', 'painted', 'final']);
 const PACE = { reference: 1.3, cutout: 1.5, points: 1.8, voxels: 2.0, clay: 2.2, painted: 2.2, final: 2.0 };
+
+const SCAN_VERTEX = `
+varying vec2 vUv;
+void main() {
+  vUv = uv;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+}`;
+
+const SCAN_PLANE_FRAGMENT = `
+uniform vec3 glow;
+uniform float opacity;
+varying vec2 vUv;
+void main() {
+  vec2 p = abs(vUv * 2.0 - 1.0);
+  float edge = max(p.x, p.y);
+  float rim = smoothstep(0.84, 1.0, edge);
+  float inner = (1.0 - smoothstep(0.0, 0.96, length(p) * 0.72)) * 0.16;
+  float alpha = clamp(inner + rim * 0.42, 0.0, 1.0) * opacity;
+  gl_FragColor = vec4(glow, alpha);
+}`;
+
+const SCAN_TRAIL_FRAGMENT = `
+uniform vec3 glow;
+uniform float opacity;
+varying vec2 vUv;
+void main() {
+  float fade = pow(vUv.y, 2.2);
+  gl_FragColor = vec4(glow, fade * 0.22 * opacity);
+}`;
 
 const CARD_VERTEX = `
 varying vec2 vUv;
@@ -101,10 +134,107 @@ export class Materializer {
     );
     this.ring.visible = false;
     this.root.add(this.ring);
+    this.scanning = true;
+    this.sweeping = false;
+    this.scanner = this.makeScanner();
+    this.root.add(this.scanner.group);
+    this.startScan(this.session);
     this.card = this.layer = this.fit = this.measured = null;
     this.chain = Promise.resolve();
     this.done = [];
     return this.session;
+  }
+
+  makeScanner() {
+    const group = new THREE.Group();
+    const planeGeo = new THREE.PlaneGeometry(2, 2);
+    planeGeo.rotateX(-Math.PI / 2);
+    const planeMat = new THREE.ShaderMaterial({
+      vertexShader: SCAN_VERTEX,
+      fragmentShader: SCAN_PLANE_FRAGMENT,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+      uniforms: { glow: { value: new THREE.Color(ACCENT) }, opacity: { value: 0 } },
+    });
+    const plane = new THREE.Mesh(planeGeo, planeMat);
+    const lineMat = new THREE.LineBasicMaterial({ color: ACCENT_BRIGHT, transparent: true, opacity: 0, depthWrite: false, blending: THREE.AdditiveBlending });
+    const frame = new THREE.LineLoop(
+      new THREE.BufferGeometry().setFromPoints([[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([x, z]) => new THREE.Vector3(x, 0, z))),
+      lineMat,
+    );
+    const trailGeo = new THREE.CylinderGeometry(Math.SQRT2, Math.SQRT2, SCAN_TRAIL, 4, 1, true);
+    trailGeo.rotateY(Math.PI / 4);
+    trailGeo.translate(0, -SCAN_TRAIL / 2, 0);
+    const trailMat = new THREE.ShaderMaterial({
+      vertexShader: SCAN_VERTEX,
+      fragmentShader: SCAN_TRAIL_FRAGMENT,
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      toneMapped: false,
+      uniforms: { glow: { value: new THREE.Color(ACCENT) }, opacity: { value: 0 } },
+    });
+    const trail = new THREE.Mesh(trailGeo, trailMat);
+    group.add(plane, frame, trail);
+    group.scale.set(SCAN_SPAN, 1, SCAN_SPAN);
+    group.visible = false;
+    return { group, planeMat, lineMat, trail, trailMat, alpha: 0, phase: 0, spanX: SCAN_SPAN, spanZ: SCAN_SPAN };
+  }
+
+  setScanning(on) {
+    this.scanning = Boolean(on);
+  }
+
+  fitScanner() {
+    if (!this.scanner || !this.layer || !this.root) return;
+    const box = new THREE.Box3().setFromObject(this.layer);
+    if (box.isEmpty()) return;
+    const size = box.getSize(new THREE.Vector3());
+    const scale = Math.max(this.root.scale.y, 1e-4);
+    const targetX = THREE.MathUtils.clamp((size.x / scale) * 0.56 + 0.08, 0.36, 0.92);
+    const targetZ = THREE.MathUtils.clamp((size.z / scale) * 0.56 + 0.08, 0.36, 0.92);
+    this.scanner.spanX = targetX;
+    this.scanner.spanZ = targetZ;
+  }
+
+  startScan(session) {
+    const scan = this.scanner;
+    const tick = (delta) => {
+      if (session !== this.session || !this.scanner) {
+        this.viewer.tickers.delete(tick);
+        return;
+      }
+      const wanted = this.scanning && !this.sweeping ? 1 : 0;
+      scan.alpha += (wanted - scan.alpha) * Math.min(1, delta * 5.0);
+      if (scan.alpha < 0.005 && wanted === 0) {
+        scan.alpha = 0;
+        scan.group.visible = false;
+        return;
+      }
+      scan.group.visible = true;
+      if (this.quick < 1) {
+        scan.group.position.y = 0.5;
+        scan.trail.visible = false;
+      } else {
+        scan.phase += delta * SCAN_SPEED;
+        const y = 0.02 + 0.96 * (0.5 - 0.5 * Math.cos(scan.phase));
+        const rising = Math.sin(scan.phase) >= 0;
+        scan.group.position.y = y;
+        scan.trail.visible = true;
+        scan.trail.scale.y = rising ? 1 : -1;
+      }
+      const blend = Math.min(1, delta * 4.0);
+      scan.group.scale.x += (scan.spanX - scan.group.scale.x) * blend;
+      scan.group.scale.z += (scan.spanZ - scan.group.scale.z) * blend;
+      scan.planeMat.uniforms.opacity.value = scan.alpha;
+      scan.lineMat.opacity = 0.9 * scan.alpha;
+      scan.trailMat.uniforms.opacity.value = scan.alpha;
+    };
+    this.viewer.tickers.add(tick);
   }
 
   cancel() {
@@ -118,7 +248,8 @@ export class Materializer {
       this.pending.parent?.remove(this.pending);
       release(this.pending);
     }
-    this.root = this.card = this.layer = this.pending = null;
+    this.root = this.card = this.layer = this.pending = this.scanner = null;
+    this.scanning = this.sweeping = false;
   }
 
   step(entry, dwell = 0) {
@@ -224,6 +355,7 @@ export class Materializer {
     this.card.onBeforeRender = () => { material.uniforms.time.value = performance.now() / 1000; };
     this.root.add(this.card);
     this.layer = this.card;
+    this.fitScanner();
     await this.tween(PACE.reference, session, (t) => { material.uniforms.reveal.value = ease(t) * 1.04; });
   }
 
@@ -266,6 +398,7 @@ export class Materializer {
     this.retire(previous);
     if (previous === this.card) this.card = null;
     this.layer = cloud;
+    this.fitScanner();
   }
 
   place(low, high) {
@@ -321,6 +454,7 @@ export class Materializer {
     this.retire(previous);
     if (previous === this.card) this.card = null;
     this.layer = cubes;
+    this.fitScanner();
     this.breathe(cubes, material, session);
   }
 
@@ -344,6 +478,7 @@ export class Materializer {
   async sweep(incoming, session, seconds) {
     const previous = this.layer;
     const cardBefore = previous && previous === this.card;
+    this.sweeping = true;
     this.clip(incoming, this.below);
     if (previous && !cardBefore) this.clip(previous, this.above);
     this.level(0);
@@ -353,12 +488,14 @@ export class Materializer {
       this.ring.material.opacity = 0.9 * (1 - Math.max(0, (t - 0.85) / 0.15));
       if (cardBefore) this.fade(previous, 1 - out(Math.min(t * 1.6, 1)));
     });
+    this.sweeping = false;
     if (session !== this.session) return false;
     this.ring.visible = false;
     this.clip(incoming, null);
     this.retire(previous);
     if (cardBefore) this.card = null;
     this.layer = incoming;
+    this.fitScanner();
     return true;
   }
 
@@ -415,8 +552,8 @@ export class Materializer {
     this.pending = null;
     this.viewer.scene.remove(this.root);
     release(this.root);
-    this.root = this.layer = this.card = null;
-    this.active = false;
+    this.root = this.layer = this.card = this.scanner = null;
+    this.active = this.scanning = this.sweeping = false;
     this.measured = this.viewer.adopt(model);
   }
 }
