@@ -5,7 +5,7 @@ import pytest
 from conftest import CUBE_CORNERS, CUBE_FACES
 from foundry3d.cli import main
 from foundry3d.errors import FoundryError
-from foundry3d.inspect_glb import inspect_glb, link_occlusion, read_glb
+from foundry3d.inspect_glb import inspect_glb, link_occlusion, read_glb, write_glb
 
 
 def test_closed_cube_passes(cube_glb):
@@ -18,6 +18,22 @@ def test_closed_cube_passes(cube_glb):
     assert [t['roles'] for t in report['textures']] == [['baseColor'], ['metallicRoughness'], ['normal']]
     assert report['textures'][0]['width'] == 16
     assert report['vramEstimateMB']['total'] > 0
+
+
+def test_tangents_are_reported_and_counted_in_the_geometry_estimate(glb_factory):
+    bare = inspect_glb(glb_factory('bare.glb'))
+    tangent = inspect_glb(glb_factory('tangent.glb', tangents=True))
+    assert bare['hasTangents'] is False and tangent['hasTangents'] is True
+    assert tangent['passed'] and tangent['triangles'] == 12 and tangent['vertices'] == 8
+    assert tangent['vramEstimateMB']['geometry'] > bare['vramEstimateMB']['geometry']
+
+
+def test_tangents_count_only_when_every_triangle_primitive_has_them(glb_factory):
+    path = glb_factory('mixed.glb', tangents=True)
+    document, binary = read_glb(path)
+    document['meshes'][0]['primitives'].append({'attributes': {'POSITION': 0}, 'indices': 1, 'material': 0})
+    write_glb(path, document, binary)
+    assert inspect_glb(path)['hasTangents'] is False
 
 
 def test_vertices_split_at_seams_are_welded_before_counting_edges(glb_factory):

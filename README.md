@@ -39,7 +39,7 @@ flowchart LR
         A["1 Reference image<br/><b>Qwen-Image 2.1</b>"] --> B["2 Cutout<br/><b>BiRefNet</b>"]
         B --> C["3 Camera field of view<br/><b>MoGe-2</b>"]
         C --> D["4 Vision features<br/><b>DINOv3</b>"]
-        D --> E["5 Structure, shape, 1536³ upsample<br/><b>Pixal3D</b> O-Voxel"]
+        D --> E["5 Structure, shape, 1536³ or 2048³ upsample<br/><b>Pixal3D</b> O-Voxel"]
         E --> F["6 Surface decode<br/><b>TRELLIS.2 shape VAE</b>"]
         F --> G["7 4K PBR + 2K normal bake<br/><b>TRELLIS.2 texture VAE</b>"]
     end
@@ -55,7 +55,7 @@ In plain words:
 2. **BiRefNet** cuts the object out of its background.
 3. **MoGe-2** estimates the camera's field of view from the picture, so the 3D model is not stretched.
 4. **DINOv3** turns the picture into the features the 3D model is conditioned on.
-5. **Pixal3D** generates the object in four diffusion passes: coarse layout, shape, a 1536³ sparse-voxel upsample, and colour.
+5. **Pixal3D** generates the object in four diffusion passes: coarse layout, shape, a 1536³ sparse-voxel upsample (2048³ with a finer 1280 cage for the High and Ultra presets), and colour.
 6. **TRELLIS.2 shape VAE** decodes the voxels into a dense surface (about 700,000 triangles).
 7. **TRELLIS.2 texture VAE** decodes colour, roughness and metallic, which are baked to 4K maps with a 2K normal map. This is the "raw" high-poly mesh.
 8. **Blender** makes it usable: levels it, trims the soles flat, decimates to your triangle budget, unwraps UVs, bakes colour, roughness, metallic, ambient occlusion and a tangent normal map from the raw surface onto the low mesh, runs the quality gate and renders the contact sheet.

@@ -324,7 +324,7 @@ def project(spec):
             repointed(obj, maps['normal'], image)
             files['normal'] = name + finish.TAILS['normal']
     finish.activate(obj)
-    bpy.ops.export_scene.gltf(filepath=os.path.join(folder, f'{name}.glb'), export_format='GLB', use_selection=True, export_yup=True, export_normals=True, export_texcoords=True, export_materials='EXPORT', export_image_format='AUTO', export_jpeg_quality=COLOUR_QUALITY)
+    bpy.ops.export_scene.gltf(filepath=os.path.join(folder, f'{name}.glb'), export_format='GLB', use_selection=True, export_yup=True, export_normals=True, export_tangents=True, export_texcoords=True, export_materials='EXPORT', export_image_format='AUTO', export_jpeg_quality=COLOUR_QUALITY)
     views = []
     mode = spec.get('views_mode') or 'none'
     if spec.get('views') and mode in finish.VIEW_MODES:

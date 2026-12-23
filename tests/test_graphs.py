@@ -66,3 +66,17 @@ def test_unknown_aspect_is_refused():
 def test_helper_graphs_share_no_node_names_with_the_progress_map():
     for graph in (text_to_image_graph('a', '', 1, 1024, 1024, 'p'), cutout_graph('a', 'p')):
         assert not set(graph) & set(NODE_STAGES)
+
+
+def test_2048_voxels_choose_the_fine_cage_and_1536_keeps_the_fast_one():
+    fine = image_to_3d_graph('a', 'b', 'c', ShapeSettings(voxels=2048))['solid']['inputs']
+    assert (fine['resolution'], fine['project_back'], fine['smooth_iters'], fine['sign_mode.qef']) == (1280, 0.7, 3, False)
+    fast = image_to_3d_graph('a', 'b', 'c', ShapeSettings(voxels=1536))['solid']['inputs']
+    assert (fast['resolution'], fast['project_back'], fast['smooth_iters'], fast['sign_mode.qef']) == (768, 0.0, 12, False)
+    assert ShapeSettings(voxels=1024).cage == 768 and ShapeSettings(voxels=2048, cage=1024).cage == 1024
+
+
+def test_the_fine_cage_moves_the_cache_key_but_1536_keys_do_not_churn():
+    assert ShapeSettings().key() == [42, 1536, 768, 700000, 4096, 2048]
+    assert ShapeSettings(seed=5, voxels=1024).key() == [5, 1024, 768, 700000, 4096, 2048]
+    assert ShapeSettings(voxels=2048).key() == [42, 2048, 1280, 700000, 4096, 2048, 0.7, 3]

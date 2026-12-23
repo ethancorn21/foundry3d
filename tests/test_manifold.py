@@ -214,3 +214,36 @@ def test_candidates_are_ranked_fit_first_then_open_edges_then_folds():
     assert closed(clean, 1000, 0.3) and closed(folded, 1000, 0.3)
     assert closed(report(solids_=2), 1000, 0.3) and closed(report(solids_=12), 1000, 0.3, whole=4) and not closed(report(solids_=40), 1000, 0.3)
     assert not closed(torn, 1000, 0.3) and not closed(shards, 1000, 0.3) and not closed(heavy, 1000, 0.3) and not closed(report(inside=1), 1000, 0.3)
+
+
+def test_unfolding_never_trades_the_body_away_for_fewer_folds(monkeypatch):
+    points, faces = sphere()
+    pivot = faces[100][0]
+    ring = [index for index, face in enumerate(faces) if pivot in face]
+    far = next(v for v in faces[ring[0]] if v != pivot)
+    points[pivot] = tuple(2.6 * points[far][axis] - 1.6 * points[pivot][axis] for axis in range(3))
+    whole = manifold.enclosed(points, faces)
+    amputated = manifold.flaws(points, manifold.capped(points, faces[:len(faces) // 4]))[0]
+    assert manifold.enclosed(points, amputated) < 0.5 * whole
+    monkeypatch.setattr(manifold, 'recapped', lambda points, faces, doomed, fewer: (list(amputated), set()))
+    assert manifold.unfolded(points, faces) == list(faces)
+
+
+def test_a_crumpled_low_mesh_is_told_apart_from_a_few_folds():
+    def report(volume_=1.0, folds=0, triangles=50000):
+        return {'volume': volume_, 'foldedFaces': folds, 'triangles': triangles}
+    assert not manifold.crumpled(report(folds=200), 0.3)
+    assert manifold.crumpled(report(folds=16000, triangles=64000), 0.3)
+    assert manifold.crumpled(report(volume_=0.0007, folds=21, triangles=4784), 0.017)
+
+
+def test_the_shell_wrap_is_the_finest_that_keeps_the_whole_object():
+    assert math.isclose(manifold.kept_reach(((0, 0, 0), (0.8, 0.5, 1.0)), ((0, 0, 0), (0.7, 0.5, 1.0))), 0.875)
+    tried = []
+
+    def keeps(voxel):
+        tried.append(round(voxel, 5))
+        return 0.85 if voxel < 0.005 else 0.999
+    assert round(manifold.finest_whole(0.0035, 0.006, keeps), 5) == 0.00547 and tried == [0.0035, 0.00438, 0.00547]
+    assert manifold.finest_whole(0.0035, 0.006, lambda voxel: 0.5) == 0.006
+    assert manifold.finest_whole(0.002, 0.002, keeps) == 0.002

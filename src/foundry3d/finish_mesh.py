@@ -219,7 +219,7 @@ def finish_mesh(config: Config, raw: Path, name: str, out: Path, settings: Finis
     glb = out / f'{name}.glb'
     link_occlusion(glb)
     inspection = inspect_glb(glb)
-    card['inspection'] = {key: inspection[key] for key in ('passed', 'problems', 'triangles', 'vertices', 'solids', 'nonManifoldEdges', 'insideOutSolids', 'misorientedEdges', 'degenerateTriangles', 'foldedFaces', 'zMin', 'size', 'vramEstimateMB', 'fileBytes')}
+    card['inspection'] = {key: inspection[key] for key in ('passed', 'problems', 'triangles', 'vertices', 'solids', 'nonManifoldEdges', 'insideOutSolids', 'misorientedEdges', 'degenerateTriangles', 'foldedFaces', 'zMin', 'size', 'vramEstimateMB', 'fileBytes', 'hasTangents')}
     card['problems'] = card['problems'] + [f'exported file: {text}' for text in inspection['problems']]
     card['passed'] = card['passed'] and inspection['passed']
     card['strict'] = settings.strict

@@ -24,8 +24,8 @@ const MODES = [
 const QUALITIES = [
   { name: 'draft', label: 'Draft', options: { tris: 10000, texture_res: 1024, voxels: 1024 } },
   { name: 'standard', label: 'Standard', options: { tris: 15000, texture_res: 2048, voxels: 1536 } },
-  { name: 'high', label: 'High', options: { tris: 50000, texture_res: 2048, voxels: 1536 } },
-  { name: 'ultra', label: 'Ultra', options: { tris: 120000, texture_res: 4096, voxels: 1536 } },
+  { name: 'high', label: 'High', options: { tris: 50000, texture_res: 2048, voxels: 2048 } },
+  { name: 'ultra', label: 'Ultra', options: { tris: 120000, texture_res: 4096, voxels: 2048 } },
 ];
 const IMAGE_TYPES = /^image\/(png|jpeg|webp)$/;
 const PROMPT_MAX = 168;

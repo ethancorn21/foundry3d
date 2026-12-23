@@ -28,7 +28,7 @@ def png_bytes(size=8, colour=(180, 120, 90)):
     return out.getvalue()
 
 
-def build_glb(path, faces=CUBE_FACES, corners=CUBE_CORNERS, lift=0.0, textured=True, split=False):
+def build_glb(path, faces=CUBE_FACES, corners=CUBE_CORNERS, lift=0.0, textured=True, split=False, tangents=False):
     points = np.array(corners, dtype=np.float32) + np.array((0.0, lift, 0.0), dtype=np.float32)
     index = np.array(faces, dtype=np.uint32)
     if split:
@@ -45,6 +45,11 @@ def build_glb(path, faces=CUBE_FACES, corners=CUBE_CORNERS, lift=0.0, textured=T
         ],
         'materials': [{'name': 'surface', 'pbrMetallicRoughness': {}}],
     }
+    if tangents:
+        chunks.append(np.tile(np.array((1.0, 0.0, 0.0, 1.0), dtype=np.float32), (len(points), 1)).tobytes())
+        views.append({'buffer': 0, 'byteOffset': len(chunks[0]) + len(chunks[1]), 'byteLength': len(chunks[2])})
+        document['accessors'].append({'bufferView': 2, 'componentType': 5126, 'count': len(points), 'type': 'VEC4'})
+        document['meshes'][0]['primitives'][0]['attributes']['TANGENT'] = 2
     if textured:
         offset = sum(len(c) for c in chunks)
         document['images'], document['textures'] = [], []

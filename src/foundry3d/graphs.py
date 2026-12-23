@@ -45,7 +45,7 @@ STAGES = (
     ('cutout', 'Cutout', 'BiRefNet'),
     ('camera', 'Camera', 'MoGe-2'),
     ('vision', 'Vision features', 'DINOv3'),
-    ('shape', 'Shape', 'Pixal3D 1536³ O-Voxel'),
+    ('shape', 'Shape', 'Pixal3D 1536³–2048³ O-Voxel'),
     ('decode', 'Surface', 'TRELLIS.2 shape VAE'),
     ('texture', 'PBR texture', 'TRELLIS.2 texture VAE'),
     ('finish', 'Game-ready finish', 'Blender'),
@@ -68,6 +68,9 @@ PREVIEW_TAPS = {'save_points': 'points', 'save_voxels': 'voxels', 'save_clay': '
 PREVIEW_CLASSES = ('MoGePointMapToMesh', 'Foundry3DSaveVoxels', 'PaintMesh')
 POINT_STRIDE = 6
 CAGE_SMOOTHING = 12
+FINE_VOXELS = 2048
+FAST_CAGE = (768, 0.0, CAGE_SMOOTHING)
+FINE_CAGE = (1280, 0.7, 3)
 CLAY_FACES = 15000
 PAINTED_FACES = 60000
 
@@ -76,13 +79,24 @@ PAINTED_FACES = 60000
 class ShapeSettings:
     seed: int = 42
     voxels: int = 1536
-    cage: int = 768
+    cage: int | None = None
     faces: int = 700000
     atlas: int = 4096
     relief: int = 2048
+    project_back: float | None = None
+    smooth_iters: int | None = None
+
+    def __post_init__(self):
+        tuned = FINE_CAGE if self.voxels >= FINE_VOXELS else FAST_CAGE
+        for name, value in zip(('cage', 'project_back', 'smooth_iters'), tuned):
+            if getattr(self, name) is None:
+                object.__setattr__(self, name, value)
 
     def key(self) -> list:
-        return [self.seed, self.voxels, self.cage, self.faces, self.atlas, self.relief]
+        legacy = [self.seed, self.voxels, self.cage, self.faces, self.atlas, self.relief]
+        if (self.project_back, self.smooth_iters) == FAST_CAGE[1:]:
+            return legacy
+        return legacy + [self.project_back, self.smooth_iters]
 
 
 def aspect_size(aspect: str) -> tuple[int, int]:
@@ -189,7 +203,7 @@ def image_to_3d_graph(picture: str, tinted: str, prefix: str, settings: ShapeSet
         'colour_stage': {'class_type': 'Trellis2TextureStage', 'inputs': {'positive': ['upsample_stage', 0], 'negative': ['upsample_stage', 1], 'shape_latent': ['detail', 0]}},
         'colour': _sampler(['denoiser', 0], 'colour_stage', seed + 1, 12, 1.0, 'normal'),
         'colour_voxels': {'class_type': 'VaeDecodeTextureTrellis', 'inputs': {'samples': ['colour', 0], 'vae': ['colour_vae', 0], 'shape_subdivides': ['surface', 1]}},
-        'solid': {'class_type': 'RemeshMesh', 'inputs': {'mesh': ['surface', 0], 'resolution': settings.cage, 'sign_mode': 'solid', 'sign_mode.fill': 20.0, 'sign_mode.qef': False, 'band': 1.0, 'project_back': 0.0, 'fix_poles': False, 'smooth_iters': CAGE_SMOOTHING, 'drop_small_components': 0.01, 'precluster_max_verts': 20000000}},
+        'solid': {'class_type': 'RemeshMesh', 'inputs': {'mesh': ['surface', 0], 'resolution': settings.cage, 'sign_mode': 'solid', 'sign_mode.fill': 20.0, 'sign_mode.qef': False, 'band': 1.0, 'project_back': settings.project_back, 'fix_poles': False, 'smooth_iters': settings.smooth_iters, 'drop_small_components': 0.01, 'precluster_max_verts': 20000000}},
         'dense': {'class_type': 'DecimateMesh', 'inputs': {'mesh': ['solid', 0], 'target_face_count': settings.faces, 'placement_mode': 'midpoint'}},
         'smooth': {'class_type': 'MeshSmoothNormals', 'inputs': {'mesh': ['dense', 0], 'crease_angle': 180.0}},
         'charts': {'class_type': 'UnwrapMesh', 'inputs': {'mesh': ['smooth', 0], 'segmenter': 'pec', 'resolution': settings.atlas, 'padding': 1, 'weld_distance': 0.0002}},

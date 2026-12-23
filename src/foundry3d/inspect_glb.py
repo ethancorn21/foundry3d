@@ -20,6 +20,7 @@ GROUNDED = 1e-5
 FOLD = -0.2
 MIP_CHAIN = 4 / 3
 VERTEX_BYTES = 44
+TANGENT_BYTES = 16
 
 
 def parse_glb(data: bytes, label: str = 'the data') -> tuple[dict, bytes]:
@@ -107,6 +108,15 @@ def placed_meshes(document: dict):
         if 'mesh' in node:
             yield node['mesh'], world
         pending += [(child, world) for child in node.get('children', [])]
+
+
+def triangle_primitives(document: dict) -> list[dict]:
+    return [primitive for mesh_index, _ in placed_meshes(document) for primitive in document['meshes'][mesh_index]['primitives'] if primitive.get('mode', 4) == 4 and 'POSITION' in primitive['attributes']]
+
+
+def carries_tangents(document: dict) -> bool:
+    primitives = triangle_primitives(document)
+    return bool(primitives) and all('TANGENT' in primitive['attributes'] for primitive in primitives)
 
 
 def gather(document: dict, binary: bytes) -> tuple[np.ndarray, np.ndarray, int]:
@@ -202,7 +212,8 @@ def inspect_glb(path: Path) -> dict:
     least, most = upright.min(axis=0), upright.max(axis=0)
     textures = texture_report(document, binary)
     texels = sum((t.get('width') or 0) * (t.get('height') or 0) for t in textures)
-    geometry = loose * VERTEX_BYTES + len(faces) * 3 * 4
+    tangents = carries_tangents(document)
+    geometry = loose * (VERTEX_BYTES + (TANGENT_BYTES if tangents else 0)) + len(faces) * 3 * 4
     materials = [{
         'name': m.get('name'),
         'baseColorTexture': 'baseColorTexture' in m.get('pbrMetallicRoughness', {}),
@@ -228,6 +239,7 @@ def inspect_glb(path: Path) -> dict:
         'warnings': warnings,
         **report,
         'watertight': report['nonManifoldEdges'] == 0,
+        'hasTangents': tangents,
         'bounds': {'min': [round(float(v), 6) for v in least], 'max': [round(float(v), 6) for v in most], 'axes': 'x right, y back, z up (glTF +Y is reported as z)'},
         'size': [round(float(v), 6) for v in most - least],
         'zMin': round(float(least[2]), 6),

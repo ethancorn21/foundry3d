@@ -80,7 +80,7 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument('--size', type=float, default=1.0, help='longest dimension of the object in metres (default 1.0)')
     generate.add_argument('--protect', default='thin', choices=PROTECTIONS, help='what decimation spares: thin features, the top (heads), or nothing (default thin)')
     generate.add_argument('--protect-strength', type=float, default=0.5)
-    generate.add_argument('--voxels', type=int, default=1536, choices=(512, 1024, 1536), help='O-Voxel resolution of the shape stage (default 1536)')
+    generate.add_argument('--voxels', type=int, default=1536, choices=(512, 1024, 1536, 2048), help='O-Voxel resolution of the shape stage (default 1536; 2048 also uses the finer 1280 cage that keeps thin detail)')
     generate.add_argument('--no-views', action='store_true', help='skip the 7-angle contact sheet')
     generate.add_argument('--views', default='all', choices=VIEW_MODES, help='all: 7 angles and a contact sheet (default); thumb: one small quarter view; none: no renders')
     generate.add_argument('--force', action='store_true', help='ignore cached pictures, meshes and assets')
@@ -263,6 +263,7 @@ def command_inspect(args) -> int:
         ('triangles', f"{report['triangles']:,}"), ('vertices', f"{report['vertices']:,}"), ('closed solids', report['solids']),
         ('non-manifold edges', report['nonManifoldEdges']), ('inside-out solids', report['insideOutSolids']), ('winding faults', report['misorientedEdges']),
         ('size (x, y, z)', ' x '.join(f'{v:.4f}' for v in report['size'])), ('z min', f"{report['zMin']:.6f}"),
+        ('tangents', 'MikkTSpace TANGENT on every primitive' if report['hasTangents'] else 'none (engines will derive their own)'),
         ('textures', ', '.join(f"{'/'.join(t['roles']) or 'unused'} {t.get('width')}x{t.get('height')}" for t in report['textures']) or 'none'),
         ('VRAM estimate', f"{vram['total']} MB uncompressed ({vram['geometry']} MB geometry), about {round(vram['geometry'] + vram['texturesBlockCompressed'], 2)} MB block-compressed"),
         ('file size', f"{report['fileBytes'] / 2 ** 20:.2f} MB"),

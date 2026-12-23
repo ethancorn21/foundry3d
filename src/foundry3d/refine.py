@@ -32,7 +32,7 @@ CROP_FRAC = 0.42
 TONE = 0.7
 PREVIEW_FOLDER = 'refine'
 GEOMETRY_KEYS = ('triangles', 'nonManifoldEdges', 'insideOutSolids', 'solids')
-INSPECTION_KEYS = ('passed', 'problems', 'triangles', 'vertices', 'solids', 'nonManifoldEdges', 'insideOutSolids', 'misorientedEdges', 'degenerateTriangles', 'foldedFaces', 'zMin', 'size', 'vramEstimateMB', 'fileBytes')
+INSPECTION_KEYS = ('passed', 'problems', 'triangles', 'vertices', 'solids', 'nonManifoldEdges', 'insideOutSolids', 'misorientedEdges', 'degenerateTriangles', 'foldedFaces', 'zMin', 'size', 'vramEstimateMB', 'fileBytes', 'hasTangents')
 Z_DRIFT = 1e-4
 
 

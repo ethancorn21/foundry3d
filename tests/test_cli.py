@@ -106,3 +106,11 @@ def test_best_effort_is_the_default_and_prints_warn(torn, capsys, tmp_path):
 def test_strict_exits_2_on_the_quality_gate(torn, capsys, tmp_path):
     code, out, err = run(['generate', 'a pair of shoes', '--out', str(tmp_path / 'lib'), '--strict', '--json'], torn, capsys)
     assert code == 2 and json.loads(out)['quality_gate'] is True and '4 non-manifold edges' in json.loads(out)['message']
+
+
+def test_generate_accepts_2048_voxels_and_sends_the_fine_cage(ready, capsys, tmp_path, fake_comfy):
+    code, out, err = run(['generate', 'ornate brass lantern', '--out', str(tmp_path / 'lib'), '--tris', '4000', '--voxels', '2048', '--json'], ready, capsys)
+    assert code == 0 and json.loads(out)['ok']
+    shaped = [graph for graph in fake_comfy.prompts if 'solid' in graph]
+    assert shaped and shaped[0]['upsample_stage']['inputs']['target_resolution'] == 2048
+    assert (shaped[0]['solid']['inputs']['resolution'], shaped[0]['solid']['inputs']['project_back'], shaped[0]['solid']['inputs']['smooth_iters']) == (1280, 0.7, 3)

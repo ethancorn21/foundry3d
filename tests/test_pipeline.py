@@ -246,3 +246,11 @@ def test_discard_unfinished_is_guarded(tmp_path):
     (emptied / 'build').mkdir(parents=True)
     assert discard_unfinished(emptied, False, [emptied / 'build']) is True and not emptied.exists()
     assert discard_unfinished(tmp_path / 'absent', True, []) is False and tmp_path.is_dir()
+
+
+def test_2048_voxels_ask_for_the_fine_cage_and_lower_settings_keep_the_fast_one():
+    fine = GenerateOptions(prompt='a lantern', voxels=2048, tris=50000).shape_settings()
+    assert (fine.voxels, fine.cage, fine.project_back, fine.smooth_iters) == (2048, 1280, 0.7, 3)
+    fast = GenerateOptions(prompt='a lantern').shape_settings()
+    assert (fast.voxels, fast.cage, fast.project_back, fast.smooth_iters) == (1536, 768, 0.0, 12)
+    assert GenerateOptions(prompt='a lantern', voxels=2048).request_key() != GenerateOptions(prompt='a lantern').request_key()

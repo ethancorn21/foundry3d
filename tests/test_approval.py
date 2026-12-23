@@ -169,3 +169,4 @@ def test_the_composer_offers_review_and_quality_without_jargon(studio):
         assert jargon not in labels, jargon
     assert 'approve_image' in script and "'awaiting_approval'" in script and "'cancelled'" in script
     assert 'tris: 120000, texture_res: 4096' in script and 'tris: 10000, texture_res: 1024, voxels: 1024' in script
+    assert 'tris: 50000, texture_res: 2048, voxels: 2048' in script and 'tris: 120000, texture_res: 4096, voxels: 2048' in script and 'tris: 15000, texture_res: 2048, voxels: 1536' in script

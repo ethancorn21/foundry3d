@@ -9,6 +9,9 @@ FOLD, FOLD_PASSES, FOLD_REACH = -0.2, 6, 3
 SHATTERED = 8
 FOLD_ALLOWANCE, FOLD_SHARE = 25, 0.0025
 WATERTIGHT_TRIES = 2
+UNFOLD_LOSS = 0.05
+CRUMPLED = 0.02
+WHOLE, LADDER = 0.98, 1.25
 
 
 def edge_key(a, b):
@@ -321,8 +324,14 @@ def recapped(points, faces, doomed, fewer):
     return None, {v for edge in bad for v in edge} | {v for index in still for v in trial[index]}
 
 
-def unfolded(points, faces, passes=FOLD_PASSES, reach=FOLD_REACH):
+def enclosed(points, faces):
+    turned, groups = solids(points, faces)
+    return sum(abs(solid_volume(points, [turned[index] for index in group])) for group in groups)
+
+
+def unfolded(points, faces, passes=FOLD_PASSES, reach=FOLD_REACH, loss=UNFOLD_LOSS):
     faces, rings = list(faces), 1
+    whole = enclosed(points, faces)
     for _ in range(passes * reach):
         bent = folded(points, faces)
         if not bent or rings > reach:
@@ -336,6 +345,8 @@ def unfolded(points, faces, passes=FOLD_PASSES, reach=FOLD_REACH):
             trial = recapped(points, faces, doomed - spared, len(bent))[0] if doomed - spared else None
         if trial is None:
             rings += 1
+        elif abs(enclosed(points, trial) - whole) > loss * whole:
+            break
         else:
             faces = trial
     return faces
@@ -387,6 +398,24 @@ def strays(islands, stray=STRAY, sheet_rim=SHEET_RIM, solid_share=SOLID_SHARE):
 def defects(report, budget, sound, whole=1):
     unfit = int(report['volume'] <= sound) + int(report['triangles'] > budget) + int(report['solids'] > whole + SHATTERED)
     return (unfit, report['nonManifoldEdges'] + report['insideOutSolids'], report['foldedFaces'])
+
+
+def kept_reach(before, after):
+    spans = [(after[1][axis] - after[0][axis]) / max(before[1][axis] - before[0][axis], 1e-12) for axis in range(3)]
+    return min(spans)
+
+
+def finest_whole(finest, coarsest, keeps, whole=WHOLE, ladder=LADDER):
+    voxel = finest
+    while voxel < coarsest:
+        if keeps(voxel) >= whole:
+            return voxel
+        voxel *= ladder
+    return coarsest
+
+
+def crumpled(report, sound, share=CRUMPLED):
+    return report['volume'] <= sound or report['foldedFaces'] > share * max(report['triangles'], 1)
 
 
 def closed(report, budget, sound, whole=1):
