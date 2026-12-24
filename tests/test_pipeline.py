@@ -248,9 +248,11 @@ def test_discard_unfinished_is_guarded(tmp_path):
     assert discard_unfinished(tmp_path / 'absent', True, []) is False and tmp_path.is_dir()
 
 
-def test_2048_voxels_ask_for_the_fine_cage_and_lower_settings_keep_the_fast_one():
+def test_each_voxel_tier_asks_for_its_own_cage_on_a_2048_atlas():
     fine = GenerateOptions(prompt='a lantern', voxels=2048, tris=50000).shape_settings()
-    assert (fine.voxels, fine.cage, fine.project_back, fine.smooth_iters) == (2048, 1280, 0.7, 3)
-    fast = GenerateOptions(prompt='a lantern').shape_settings()
-    assert (fast.voxels, fast.cage, fast.project_back, fast.smooth_iters) == (1536, 768, 0.0, 12)
+    assert (fine.voxels, fine.cage, fine.project_back, fine.smooth_iters, fine.atlas) == (2048, 1280, 0.7, 3, 2048)
+    usual = GenerateOptions(prompt='a lantern').shape_settings()
+    assert (usual.voxels, usual.cage, usual.project_back, usual.smooth_iters, usual.atlas) == (1536, 1024, 0.7, 3, 2048)
+    draft = GenerateOptions(prompt='a lantern', voxels=1024).shape_settings()
+    assert (draft.cage, draft.project_back, draft.smooth_iters, draft.atlas) == (768, 0.7, 3, 2048)
     assert GenerateOptions(prompt='a lantern', voxels=2048).request_key() != GenerateOptions(prompt='a lantern').request_key()

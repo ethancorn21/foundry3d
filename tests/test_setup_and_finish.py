@@ -33,7 +33,7 @@ def test_dry_run_lists_every_checkpoint_and_downloads_nothing(tmp_path):
         raise AssertionError('a dry run must not open the network')
     report = setup(Config(models_dir=tmp_path / 'models', sources={}), dry_run=True, opener=refuse)
     assert len(report['checkpoints']) == 9 and all(entry['action'] == 'would download' for entry in report['checkpoints'])
-    assert report['pending_bytes'] == sum(c.size for c in CHECKPOINTS) and 27e9 < report['pending_bytes'] < 28e9
+    assert report['pending_bytes'] == sum(c.size for c in CHECKPOINTS) and 31.5e9 < report['pending_bytes'] < 32.5e9
     assert not (tmp_path / 'models').exists()
 
 
@@ -101,7 +101,7 @@ def test_local_doctor_finds_checkpoints_and_missing_nodes(tmp_path):
     (comfy / 'main.py').write_text('')
     (comfy / 'comfyui_version.py').write_text('__version__ = "0.43.1"\n')
     (comfy / 'nodes.py').write_text('NODE = {"KSampler": 1, "LoadImage": 2}')
-    assert 'Pixal3DConditioning' in static_nodes(comfy) and 'KSampler' not in static_nodes(comfy)
+    assert 'Trellis2Conditioning' in static_nodes(comfy) and 'Pixal3DConditioning' not in static_nodes(comfy) and 'KSampler' not in static_nodes(comfy)
     report = doctor(Config(comfyui_dir=comfy, comfyui_python=fake_blender(tmp_path, '0'), models_dir=comfy / 'models', sources={}))
     by_name = {check['name']: check for check in report['checks']}
     assert by_name['comfyui']['status'] == 'ok' and '0.43.1' in by_name['comfyui']['detail']

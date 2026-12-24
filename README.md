@@ -37,11 +37,11 @@ flowchart LR
     I([Your picture]) --> B
     subgraph ComfyUI
         A["1 Reference image<br/><b>Qwen-Image 2.1</b>"] --> B["2 Cutout<br/><b>BiRefNet</b>"]
-        B --> C["3 Camera field of view<br/><b>MoGe-2</b>"]
+        B --> C["3 Depth preview<br/><b>MoGe-2</b>"]
         C --> D["4 Vision features<br/><b>DINOv3</b>"]
-        D --> E["5 Structure, shape, 1536³ or 2048³ upsample<br/><b>Pixal3D</b> O-Voxel"]
+        D --> E["5 Structure, shape, 1024³ to 2048³ upsample<br/><b>TRELLIS.2</b> O-Voxel"]
         E --> F["6 Surface decode<br/><b>TRELLIS.2 shape VAE</b>"]
-        F --> G["7 4K PBR + 2K normal bake<br/><b>TRELLIS.2 texture VAE</b>"]
+        F --> G["7 2K PBR + normal bake<br/><b>TRELLIS.2 texture VAE</b>"]
     end
     G --> H["8 Decimate, unwrap, bake, QA, render<br/><b>Blender</b>"]
     H --> O([asset.glb + textures])
@@ -53,11 +53,11 @@ In plain words:
 
 1. **Qwen-Image 2.1** paints a studio photograph of your prompt: one object, plain backdrop, even light. Skipped when you bring your own picture.
 2. **BiRefNet** cuts the object out of its background.
-3. **MoGe-2** estimates the camera's field of view from the picture, so the 3D model is not stretched.
+3. **MoGe-2** estimates depth from the picture for the live point-cloud preview.
 4. **DINOv3** turns the picture into the features the 3D model is conditioned on.
-5. **Pixal3D** generates the object in four diffusion passes: coarse layout, shape, a 1536³ sparse-voxel upsample (2048³ with a finer 1280 cage for the High and Ultra presets), and colour.
+5. **TRELLIS.2** generates the object in four diffusion passes: coarse layout, shape, a sparse-voxel upsample (1024³ for Draft, 1536³ for Standard, High and Ultra, 2048³ on request with `--voxels 2048`), and colour. Each voxel size has its own tuned remesh cage.
 6. **TRELLIS.2 shape VAE** decodes the voxels into a dense surface (about 700,000 triangles).
-7. **TRELLIS.2 texture VAE** decodes colour, roughness and metallic, which are baked to 4K maps with a 2K normal map. This is the "raw" high-poly mesh.
+7. **TRELLIS.2 texture VAE** decodes colour, roughness and metallic, which are baked to a 2K atlas with a normal map. This is the "raw" high-poly mesh.
 8. **Blender** makes it usable: levels it, trims the soles flat, decimates to your triangle budget, unwraps UVs, bakes colour, roughness, metallic, ambient occlusion and a tangent normal map from the raw surface onto the low mesh, runs the quality gate and renders the contact sheet.
 
 Stage 8 is what separates a demo from an asset. A raw generated mesh has hundreds of thousands of triangles, open edges, loose fragments and a tilt. The finished one passes a hard gate:
@@ -76,7 +76,7 @@ If the gate fails, the command exits non-zero and says why.
 
 ### 1. Install
 
-You need a CUDA GPU, [ComfyUI](https://github.com/comfyanonymous/ComfyUI) v0.43 or newer (the Pixal3D, TRELLIS.2, MoGe and background-removal nodes are built in; no custom nodes needed) and [Blender](https://www.blender.org/download/) (tested on 5.2; 4.2 is the minimum the tool accepts and is untested).
+You need a CUDA GPU, [ComfyUI](https://github.com/comfyanonymous/ComfyUI) v0.43 or newer (the TRELLIS.2, MoGe and background-removal nodes are built in; no custom nodes needed) and [Blender](https://www.blender.org/download/) (tested on 5.2; 4.2 is the minimum the tool accepts and is untested).
 
 ```bash
 git clone https://github.com/ethancorn21/foundry3d
@@ -119,7 +119,7 @@ Type a prompt or drop a picture, pick a material and a plinth, set the triangle 
 | `STAGE 1/8 · REFERENCE IMAGE` | the picture, scanned in on a floating card | Qwen-Image 2.1 output |
 | `STAGE 2/8 · ALPHA CUTOUT` | the backdrop dissolves, the subject stays | BiRefNet matte, as an RGBA PNG |
 | `STAGE 3/8 · 3D DEPTH POINT CLOUD` | the flat cutout extrudes into coloured points | MoGe-2 point map, up to 15,000 points in a ~200 KB `.glb` |
-| `STAGE 5/8 · 32³ VOXEL STRUCTURE` | glowing cubes assemble from the ground up | occupied cells of the Pixal3D coarse layout, a 20 to 35 KB JSON list |
+| `STAGE 5/8 · 32³ VOXEL STRUCTURE` | glowing cubes assemble from the ground up | occupied cells of the TRELLIS.2 coarse layout, a 20 to 35 KB JSON list |
 | `STAGE 6/8 · CLAY SCULPT` | an untextured sculpt rises through the cubes | the decoded surface, decimated to 15,000 triangles |
 | `STAGE 7/8 · PBR TEXTURES` | colour sweeps up the clay | texture voxels painted onto a 60,000-triangle preview |
 | `STAGE 8/8 · FINAL GAME ASSET` | the finished, grounded, quality-gated `.glb` | Blender |
@@ -160,6 +160,7 @@ The options that matter most:
 | `--seed` | 42 | another seed gives another take |
 | `--base` | `auto` | `auto` trims the soles flat; `strip` removes a generated ground slab or pedestal; `keep` touches nothing |
 | `--roughness-scale`, `--metallic-scale`, `--ao-strength` | 1, 1, 0.5 | fine control over the baked maps |
+| `--part` | none | build this named detail (for example `"brass lock"`) on its own at full resolution and attach it flush to the body; placement assumes the picture shows the object from the front, so for anything else paint the part in the studio's Brush mode instead |
 | `--json` | off | one JSON document on stdout, nothing else |
 
 `foundry3d generate --help` lists the rest. Re-running with different finishing options reuses the cached reference picture and raw mesh, so a new material or triangle budget takes about a minute instead of five.
@@ -329,9 +330,9 @@ foundry3d's own code is MIT. It downloads these weights from Hugging Face; each 
 | `qwen_image_2.1_vae_bf16` | Comfy-Org/Qwen-Image-2.1 | 0.68 GB | Qwen Research License |
 | `birefnet` | [Comfy-Org/BiRefNet](https://huggingface.co/Comfy-Org/BiRefNet) | 0.44 GB | MIT |
 | `moge_2_vitl_normal_fp16` | [Comfy-Org/MoGe](https://huggingface.co/Comfy-Org/MoGe) | 0.66 GB | MIT |
-| `dino_v3_L_naf_fp32` | [Comfy-Org/Pixal3D](https://huggingface.co/Comfy-Org/Pixal3D) | 1.22 GB | DINOv3 License (NAF part Apache-2.0) |
-| `pixal3d_int8_convrot` | Comfy-Org/Pixal3D | 5.58 GB | MIT |
-| `trellis_2_shape_vae_bf16` | [Comfy-Org/TRELLIS.2](https://huggingface.co/Comfy-Org/TRELLIS.2) | 1.10 GB | MIT |
+| `dino_v3_vit_l` | [Comfy-Org/TRELLIS.2](https://huggingface.co/Comfy-Org/TRELLIS.2) | 1.21 GB | DINOv3 License |
+| `trellis_2_bf16` | Comfy-Org/TRELLIS.2 | 10.34 GB | MIT |
+| `trellis_2_shape_vae_bf16` | Comfy-Org/TRELLIS.2 | 1.10 GB | MIT |
 | `trellis_2_texture_vae_bf16` | Comfy-Org/TRELLIS.2 | 0.95 GB | MIT |
 
 Licences are as stated on each model card at the time of writing. If the Qwen licence does not suit you, bring your own reference picture with `--image`: stages 2 to 8 use only the other six files. `foundry3d setup --dry-run` prints this list with what is already on disk.

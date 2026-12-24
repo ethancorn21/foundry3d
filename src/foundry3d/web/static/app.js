@@ -16,16 +16,17 @@ const memory = (() => {
 const FINISHED = ['done', 'failed', 'cancelled'];
 const LIVE = ['running', 'queued', 'awaiting_approval'];
 const COMPLETE = ['done', 'cached', 'skipped'];
-const WEIGHTS = { reference: 10, cutout: 2, camera: 1, vision: 2, shape: 38, decode: 6, texture: 24, finish: 17 };
+const WEIGHTS = { reference: 10, cutout: 2, camera: 1, vision: 2, shape: 38, decode: 6, texture: 24, finish: 17, build: 40, attach: 4 };
+const BRUSH_KINDS = ['touchup', 'part'];
 const MODES = [
   { name: 'auto', label: 'Auto', review: false },
   { name: 'review', label: 'Review image', review: true },
 ];
 const QUALITIES = [
   { name: 'draft', label: 'Draft', options: { tris: 10000, texture_res: 1024, voxels: 1024 } },
-  { name: 'standard', label: 'Standard', options: { tris: 15000, texture_res: 2048, voxels: 1536 } },
-  { name: 'high', label: 'High', options: { tris: 50000, texture_res: 2048, voxels: 2048 } },
-  { name: 'ultra', label: 'Ultra', options: { tris: 120000, texture_res: 4096, voxels: 2048 } },
+  { name: 'standard', label: 'Standard', options: { tris: 20000, texture_res: 2048, voxels: 1536 } },
+  { name: 'high', label: 'High', options: { tris: 50000, texture_res: 2048, voxels: 1536 } },
+  { name: 'ultra', label: 'Ultra', options: { tris: 120000, texture_res: 4096, voxels: 1536 } },
 ];
 const IMAGE_TYPES = /^image\/(png|jpeg|webp)$/;
 const PROMPT_MAX = 168;
@@ -51,11 +52,13 @@ const STROKE = 'rgba(107, 158, 255, 0.48)';
 const WORDS = {
   create: { placeholder: 'Describe an object…', go: 'Create', going: 'Creating…' },
   brush: { placeholder: 'Describe the change (optional)…', go: 'Touch up', going: 'Touching up…' },
-  review: { create: ['Happy with this picture?', 'Continue'], touchup: ['Apply this change?', 'Apply'] },
+  part: { placeholder: 'Describe this part (optional)…', go: 'Rebuild part', going: 'Rebuilding…' },
+  review: { create: ['Happy with this picture?', 'Continue'], touchup: ['Apply this change?', 'Apply'], part: ['Happy with this part?', 'Attach'] },
 };
 const SAY = {
   failed: "Couldn't generate that. Try again.",
   touchup: "Couldn't touch that up. Paint over the object and try again.",
+  part: "Couldn't rebuild that part. Paint over the part and try again.",
   start: "Couldn't start that. Try again.",
   offline: "Couldn't reach foundry3d. Check that it's running.",
   file: 'Use a PNG, JPEG, or WebP image.',
@@ -71,8 +74,8 @@ const GPU_SAY = { ready: 'Ready', local: 'Not ready', remote: 'Offline' };
 const state = { upload: null, job: null, current: null, assets: [], asset: null, fed: 0, watching: false, building: false, progress: 0, timer: null, source: null, options: [], highlight: -1, mode: MODES[0], quality: QUALITIES[1], acting: false };
 const status = { viewer: 'idle', asset: null, triangles: null, errors: [], warnings: [], build: 'idle', stage: null, stages: [], alert: null, gpu: null };
 const gpu = { info: null, pane: 'local', busy: false, chosen: false, opener: null };
-const brush = { on: false, painting: false, painted: false, active: false, size: BRUSHES[1], last: null, pointer: null, draft: '', kind: null, waiting: null, mask: document.createElement('canvas') };
-status.brush = { on: false, painted: false };
+const brush = { on: false, painting: false, painted: false, active: false, size: BRUSHES[1], last: null, pointer: null, draft: '', kind: null, mode: 'touchup', waiting: null, scanning: false, mask: document.createElement('canvas') };
+status.brush = { on: false, painted: false, mode: 'touchup' };
 window.foundry3d = status;
 window.addEventListener('error', (event) => status.errors.push(String(event.message)));
 window.addEventListener('unhandledrejection', (event) => status.errors.push(String(event.reason?.message || event.reason)));
@@ -312,7 +315,8 @@ function clearImage() {
 }
 
 function words() {
-  return brush.on || brush.active ? WORDS.brush : WORDS.create;
+  if (!brush.on && !brush.active) return WORDS.create;
+  return (brush.kind || brush.mode) === 'part' ? WORDS.part : WORDS.brush;
 }
 
 function busy(on) {
@@ -362,8 +366,9 @@ function showPreview(job) {
 
 function review(job) {
   const pausing = Boolean(job) && job.status === 'awaiting_approval';
-  const touching = (job?.kind || brush.kind) === 'touchup';
-  const [question, yes] = touching ? WORDS.review.touchup : WORDS.review.create;
+  const kind = job?.kind || brush.kind;
+  const touching = BRUSH_KINDS.includes(kind);
+  const [question, yes] = touching ? WORDS.review[kind] : WORDS.review.create;
   $('approval-text').textContent = question;
   $('approval-continue').textContent = yes;
   if (pausing && touching && job.touchup_preview) brush.waiting = job;
@@ -439,8 +444,25 @@ function running(job) {
   return job.stages.find((stage) => stage.status === 'running') || null;
 }
 
+function scanPart(job) {
+  const shaping = job.status === 'running' && job.stages.some((stage) => ['build', 'attach'].includes(stage.key) && stage.status === 'running');
+  if (shaping && !brush.scanning && viewer?.model) {
+    materializer.scanOver(viewer.model);
+    brush.scanning = true;
+  }
+  if (brush.scanning) materializer.setScanning(shaping);
+}
+
+function stopScan() {
+  if (!brush.scanning) return;
+  brush.scanning = false;
+  materializer?.cancel();
+}
+
 function feed(job) {
-  if (!materializer || !state.watching || job.kind === 'touchup') return;
+  if (!materializer || !state.watching) return;
+  if (job.kind === 'part') return scanPart(job);
+  if (job.kind === 'touchup') return;
   if (!state.building && (job.status === 'queued' || job.previews.length || running(job))) {
     state.building = true;
     status.build = 'live';
@@ -458,7 +480,7 @@ function feed(job) {
 
 function watch(job) {
   brush.kind = job.kind || null;
-  brush.active = job.kind === 'touchup';
+  brush.active = BRUSH_KINDS.includes(job.kind);
   brush.waiting = null;
   state.job = job.id;
   state.fed = 0;
@@ -510,7 +532,7 @@ async function poll() {
 
 async function finish(job) {
   state.job = null;
-  if (job.kind === 'touchup') return finishTouchup(job);
+  if (BRUSH_KINDS.includes(job.kind)) return finishTouchup(job);
   busy(false);
   const built = state.building;
   state.building = state.watching = false;
@@ -530,9 +552,11 @@ async function finish(job) {
 }
 
 async function finishTouchup(job) {
+  const kind = job.kind;
   brush.active = false;
   brush.kind = null;
   brush.waiting = null;
+  stopScan();
   busy(false);
   state.watching = state.building = false;
   status.build = 'idle';
@@ -544,7 +568,7 @@ async function finishTouchup(job) {
   }
   paintComposer();
   if (job.status === 'failed') {
-    say(SAY.touchup, true);
+    say(kind === 'part' ? SAY.part : SAY.touchup, true);
     $('alert-close').dataset.job = job.id;
   }
 }
@@ -750,8 +774,10 @@ function paintComposer() {
   $('brush-toggle').classList.toggle('on', on);
   $('brush-toggle').setAttribute('aria-pressed', String(on));
   for (const button of document.querySelectorAll('.size')) button.setAttribute('aria-pressed', String(button.dataset.size === brush.size.name));
+  for (const button of document.querySelectorAll('.brush-kind button')) button.setAttribute('aria-pressed', String(button.dataset.kind === brush.mode));
+  status.brush.mode = brush.mode;
   $('prompt').placeholder = words().placeholder;
-  $('prompt').setAttribute('aria-label', on ? 'Describe the change' : 'Describe an object');
+  $('prompt').setAttribute('aria-label', on ? (brush.mode === 'part' ? 'Describe this part' : 'Describe the change') : 'Describe an object');
   if (!state.job) {
     $('go').textContent = words().go;
     $('go').disabled = on && !brush.painted;
@@ -784,6 +810,12 @@ function exitBrush() {
   growPrompt();
 }
 
+function pickKind(kind) {
+  if (!BRUSH_KINDS.includes(kind) || brush.active) return;
+  brush.mode = kind;
+  paintComposer();
+}
+
 function pickBrush(name) {
   brush.size = BRUSHES.find((size) => size.name === name) || brush.size;
   paintComposer();
@@ -797,22 +829,23 @@ function stepBrush(by) {
 async function touchUp() {
   if (state.job || !brush.painted || !state.asset || !viewer) return;
   say(null);
+  const kind = brush.mode;
   brush.active = true;
-  brush.kind = 'touchup';
+  brush.kind = kind;
   $('brush-ring').hidden = true;
   busy(true);
   state.progress = 0;
   progress({ status: 'queued', stages: [] });
   const body = { camera: viewer.getCameraState(), mask: brush.mask.toDataURL('image/png'), prompt: $('prompt').value.trim() };
   try {
-    watch(await api(`/api/assets/${encodeURIComponent(state.asset.name)}/touchup`, body));
+    watch(await api(`/api/assets/${encodeURIComponent(state.asset.name)}/${kind}`, body));
   } catch (problem) {
     note(problem);
     brush.active = false;
     brush.kind = null;
     busy(false);
     $('progress-bar').hidden = true;
-    say(problem.code === 0 ? SAY.offline : SAY.touchup);
+    say(problem.code === 0 ? SAY.offline : kind === 'part' ? SAY.part : SAY.touchup);
   }
 }
 
@@ -1143,6 +1176,7 @@ $('brush-toggle').addEventListener('click', () => (brush.on ? exitBrush() : ente
 $('brush-clear').addEventListener('click', clearMask);
 $('brush-cancel').addEventListener('click', exitBrush);
 for (const button of document.querySelectorAll('.size')) button.addEventListener('click', () => pickBrush(button.dataset.size));
+for (const button of document.querySelectorAll('.brush-kind button')) button.addEventListener('click', () => pickKind(button.dataset.kind));
 $('app').addEventListener('pointerdown', startStroke, true);
 window.addEventListener('pointermove', moveStroke);
 window.addEventListener('pointerup', endStroke);

@@ -69,3 +69,14 @@ def miss_rate(missed, covered):
 def atlas_rates(covered, painted):
     surface = int(np.count_nonzero(covered))
     return {'uvCoverage': round(surface / max(covered.size, 1), 3), 'colourMissRate': miss_rate(surface - int(np.count_nonzero(painted & covered)), covered)}
+
+
+def unpainted(hit):
+    return ~np.asarray(hit, dtype=bool)
+
+
+def painted_texels(covered, hit, seat):
+    covered = np.asarray(covered, dtype=bool)
+    painted = covered.copy()
+    painted[covered] = ~unpainted(np.asarray(hit, dtype=bool)[covered]) | np.asarray(seat, dtype=bool)
+    return painted

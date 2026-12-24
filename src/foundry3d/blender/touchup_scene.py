@@ -139,7 +139,8 @@ def project(spec):
         image = rs.written(filled, name, finish.TAILS['colour'], 'sRGB', 'JPEG', out)
         rs.repointed(obj, maps['colour'], image)
         files['colour'] = name + finish.TAILS['colour']
-    finish.activate(obj)
+    extras, least, most = finish.with_parts(least, most)
+    finish.activate(obj, extras)
     bpy.ops.export_scene.gltf(filepath=os.path.join(out, f'{name}.glb'), export_format='GLB', use_selection=True, export_yup=True, export_normals=True, export_tangents=True, export_texcoords=True, export_materials='EXPORT', export_image_format='AUTO', export_jpeg_quality=COLOUR_QUALITY)
     views = []
     mode = spec.get('views_mode') or 'none'

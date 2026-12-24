@@ -26,6 +26,13 @@ SOUND_SHARE, SOUND_FLAWS = 0.3, 0.001
 FOLD, FOLD_PASSES = -0.2, 6
 VIEWS = (('front', 0, 8, 1.0, 0.5), ('quarter', 40, 22, 1.0, 0.5), ('side', 90, 8, 1.0, 0.5), ('back', 180, 8, 1.0, 0.5), ('top', 20, 76, 1.0, 0.5), ('detail', 30, 14, 2.0, 0.7), ('base_contact', 25, 3, 2.0, 0.08))
 VIEW_SIDE, VIEW_LENS, VIEW_SAMPLES, VIEW_FIT = 640, 85.0, 48, 0.88
+SKY_STRENGTH = 1.15
+BACKDROP = (0.62, 0.66, 0.72)
+SKY_BANDS = ((0.0, (0.14, 0.15, 0.17)), (0.55, (0.38, 0.40, 0.44)), (0.72, (1.6, 1.58, 1.52)), (0.86, (0.35, 0.38, 0.44)), (0.95, (1.4, 1.45, 1.55)))
+SOFTBOX_REACH = 0.72
+SOFTBOXES = (('key', (2.5, -3.06, 2.78), 160.0, 2.22, (1.0, 0.96, 0.90)), ('rim', (-2.78, 2.5, 2.22), 95.0, 2.5, (0.85, 0.92, 1.0)), ('fill', (-2.22, -2.22, 1.11), 45.0, 3.06, (0.94, 0.96, 1.0)))
+SOFTBOX_TAG = 'softbox_'
+PART_TAG = 'attached_part_'
 THUMB_SIDE, THUMB_SAMPLES = 384, 16
 VIEW_MODES = {'all': (VIEW_SIDE, VIEW_SAMPLES, VIEWS), 'thumb': (THUMB_SIDE, THUMB_SAMPLES, tuple(view for view in VIEWS if view[0] == 'quarter'))}
 FLAT_CARD, FLAT_CARD_SPREAD = 0.015, 0.6
@@ -40,7 +47,7 @@ LOW_ZONE, LEVEL_BIN, UPWARD = 0.2, 0.002, 0.8
 BASE_AREA, BASE_RUN, BASE_GAP = 0.012, 0.03, 2
 OUTLINE_STEP, OUTLINE_SOLES, OUTLINE_RIM, OUTLINE_WAIST, SECTORS = 0.004, 3, 10, 15, 48
 BASE_FILL, BASE_KEPT, BASE_WAIST = 0.55, 0.8, 0.62
-GUTTER, UNPAINTED = 24, 0.04
+GUTTER = 24
 EMIT_SAMPLES, HIT = 4, 0.5
 COLOUR_QUALITY = 90
 UV_CRUSH = 0.05
@@ -130,18 +137,45 @@ def activate(obj, others=()):
     bpy.context.view_layer.objects.active = obj
 
 
-def bring_in(path, yaw):
+def attached(objects=None):
+    return [obj for obj in (bpy.context.scene.objects if objects is None else objects) if obj.type == 'MESH' and obj.name.startswith(PART_TAG)]
+
+
+def flattened_transform(obj, turn):
+    placed = obj.matrix_world.copy()
+    obj.parent = None
+    obj.data.transform(turn @ placed)
+    obj.matrix_world = Matrix.Identity(4)
+
+
+def bring_in(path, yaw, apart=False):
     bpy.ops.import_scene.gltf(filepath=path)
-    parts = [o for o in bpy.context.scene.objects if o.type == 'MESH']
+    meshes = [o for o in bpy.context.scene.objects if o.type == 'MESH']
+    kept = attached(meshes) if apart else []
+    parts = [o for o in meshes if o not in kept]
     if not parts:
         raise SystemExit('the raw file holds no mesh')
+    turn = Matrix.Rotation(math.radians(yaw), 4, 'Z')
+    for extra in kept:
+        flattened_transform(extra, turn)
+        extra.hide_render = True
     activate(parts[0], parts[1:])
     if len(parts) > 1:
         bpy.ops.object.join()
     obj = bpy.context.view_layer.objects.active
-    obj.data.transform(Matrix.Rotation(math.radians(yaw), 4, 'Z') @ obj.matrix_world)
+    obj.data.transform(turn @ obj.matrix_world)
     obj.matrix_world = Matrix.Identity(4)
     return obj
+
+
+def with_parts(least, most):
+    extras = attached()
+    corners = [np.asarray(least, dtype=np.float64), np.asarray(most, dtype=np.float64)]
+    for extra in extras:
+        extra.hide_render = False
+        low, high, _ = bounds(extra.data)
+        corners += [low, high]
+    return extras, np.min(corners, axis=0), np.max(corners, axis=0)
 
 
 def native_maps(obj):
@@ -891,28 +925,32 @@ def located(low, texture):
     return covered, spots
 
 
-def baked(kind):
+def cpu_only(scene):
+    prefs = bpy.context.preferences.addons['cycles'].preferences
+    for device in prefs.devices:
+        device.use = device.type == 'CPU'
+    prefs.compute_device_type = 'NONE'
+    scene.cycles.device = 'CPU'
+
+
+def on_any_device(work, what):
     scene = bpy.context.scene
     try:
-        bpy.ops.object.bake(type=kind)
+        work()
     except RuntimeError as problem:
         if scene.cycles.device != 'GPU':
             raise
-        say(f'the GPU {kind.lower()} bake failed ({str(problem).strip()[:160]}); baking on the CPU instead')
-        scene.cycles.device = 'CPU'
-        bpy.ops.object.bake(type=kind)
+        say(f'the GPU {what} failed ({str(problem).strip()[:160]}); working on the CPU instead')
+        cpu_only(scene)
+        work()
+
+
+def baked(kind):
+    on_any_device(lambda: bpy.ops.object.bake(type=kind), f'{kind.lower()} bake')
 
 
 def rendered():
-    scene = bpy.context.scene
-    try:
-        bpy.ops.render.render(write_still=True)
-    except RuntimeError as problem:
-        if scene.cycles.device != 'GPU':
-            raise
-        say(f'the GPU render failed ({str(problem).strip()[:160]}); rendering on the CPU instead')
-        scene.cycles.device = 'CPU'
-        bpy.ops.render.render(write_still=True)
+    on_any_device(lambda: bpy.ops.render.render(write_still=True), 'render')
 
 
 def emitter(name, build):
@@ -975,7 +1013,7 @@ def native_bake(figure, low, maps, texture, covered, voxel):
         aimed(cage(voxel, rescue=True))
         again_hit, again_colour, again_finish = native_pass(figure, low, maps, texture)
         aimed(cage(voxel))
-        take = missed & again_hit & (again_colour.max(axis=2) > UNPAINTED)
+        take = missed & again_hit
         hit, colour, finish = hit | take, texels.composited(colour, again_colour, take), texels.composited(finish, again_finish, take)
         rescue['rescued'] = int(take.sum())
     bpy.context.scene.cycles.samples = samples
@@ -1085,9 +1123,8 @@ def bake(figure, slab, low, maps, spec, folder, name, voxel):
     body_texels[covered] = ~seat
     hit, colour_bake, finish_bake, colour_rescue = native_bake(figure, low, maps, texture, body_texels, voxel)
     colour = colour_bake[covered]
-    dark = colour.max(axis=1) <= UNPAINTED
-    unpainted = ~hit[covered] | dark
-    rescue = {'colour': {**colour_rescue, 'stillMissed': int((~hit[covered] & ~seat).sum()), 'dark': int((hit[covered] & dark).sum())}}
+    unpainted = texels.unpainted(hit[covered])
+    rescue = {'colour': {**colour_rescue, 'stillMissed': int((unpainted & ~seat).sum())}}
     finish = finish_bake[covered][:, 1:] if finish_bake is not None else np.tile(np.array((DEFAULT_ROUGHNESS, 0.0), dtype=np.float32), (len(spots), 1))
     colour, finish, native = styled(colour, finish, ~unpainted & ~seat, look)
     body = ~unpainted & ~seat
@@ -1095,8 +1132,7 @@ def bake(figure, slab, low, maps, spec, folder, name, voxel):
     usual_finish = np.median(finish[body], axis=0) if body.any() else np.array((DEFAULT_ROUGHNESS, 0.0))
     seat_colour = np.array(spec['plinth_colour']) if spec['plinth_colour'] else usual_colour * PLINTH_SHADE
     colour[seat], finish[seat] = seat_colour, usual_finish
-    painted = covered.copy()
-    painted[covered] = ~unpainted | seat
+    painted = texels.painted_texels(covered, hit, seat)
     sheet = np.zeros((texture, texture, 3), dtype=np.float32)
     sheet[covered] = colour
     colour_sheet = texels.pulled(sheet, painted, usual_colour)
@@ -1107,7 +1143,7 @@ def bake(figure, slab, low, maps, spec, folder, name, voxel):
     surface_texels = max(int(covered.sum()), 1)
     rates = texels.atlas_rates(covered, painted)
     wide = cage(voxel, rescue=True)[0]
-    say(f'{name}: colour and finish of {int(covered.sum())} texels ({rates["uvCoverage"]:.1%} of the atlas) baked from the raw surface through a {scene.render.bake.cage_extrusion:.3f} cage; {colour_rescue["missed"]} missed there, {colour_rescue["rescued"]} of them recovered through a {wide:.3f} rescue cage; {rescue["colour"]["stillMissed"]} still missed and {rescue["colour"]["dark"]} too dark to trust, filled from their neighbours; bake device {device if scene.cycles.device == "GPU" else "CPU"}')
+    say(f'{name}: colour and finish of {int(covered.sum())} texels ({rates["uvCoverage"]:.1%} of the atlas) baked from the raw surface through a {scene.render.bake.cage_extrusion:.3f} cage; {colour_rescue["missed"]} missed there, {colour_rescue["rescued"]} of them recovered through a {wide:.3f} rescue cage; {rescue["colour"]["stillMissed"]} still missed, filled from their neighbours; bake device {device if scene.cycles.device == "GPU" else "CPU"}')
     surface = bpy.data.materials.new(name)
     surface.use_nodes = True
     tree = surface.node_tree
@@ -1169,18 +1205,54 @@ def studio(side, samples):
     scene.render.resolution_x, scene.render.resolution_y = side, side
     scene.render.image_settings.file_format = 'JPEG'
     scene.render.image_settings.quality = 90
-    world = bpy.data.worlds.new('studio')
-    world.use_nodes = True
-    world.node_tree.nodes['Background'].inputs[0].default_value = (0.62, 0.66, 0.72, 1.0)
-    scene.world = world
-    sun = bpy.data.objects.new('sun', bpy.data.lights.new('sun', 'SUN'))
-    sun.data.energy, sun.data.angle = 3.5, math.radians(6)
-    sun.rotation_euler = (math.radians(48), 0.0, math.radians(-38))
-    scene.collection.objects.link(sun)
+    scene.world = softbox_dome()
     camera = bpy.data.objects.new('camera', bpy.data.cameras.new('camera'))
     scene.collection.objects.link(camera)
     scene.camera = camera
     return camera
+
+
+def softbox_dome():
+    world = bpy.data.worlds.new('studio')
+    world.use_nodes = True
+    tree = world.node_tree
+    tree.nodes.clear()
+    place = tree.nodes.new('ShaderNodeTexCoord')
+    split = tree.nodes.new('ShaderNodeSeparateXYZ')
+    tree.links.new(place.outputs['Generated'], split.inputs['Vector'])
+    ramp = tree.nodes.new('ShaderNodeValToRGB')
+    stops = ramp.color_ramp.elements
+    for index, (at, colour) in enumerate(SKY_BANDS):
+        stop = stops[index] if index < len(stops) else stops.new(at)
+        stop.position, stop.color = at, (*colour, 1.0)
+    tree.links.new(split.outputs['Z'], ramp.inputs['Fac'])
+    glow = tree.nodes.new('ShaderNodeBackground')
+    glow.inputs['Strength'].default_value = SKY_STRENGTH
+    tree.links.new(ramp.outputs['Color'], glow.inputs['Color'])
+    backdrop = tree.nodes.new('ShaderNodeBackground')
+    backdrop.inputs['Color'].default_value = (*BACKDROP, 1.0)
+    seen = tree.nodes.new('ShaderNodeLightPath')
+    either = tree.nodes.new('ShaderNodeMixShader')
+    tree.links.new(seen.outputs['Is Camera Ray'], either.inputs['Fac'])
+    tree.links.new(glow.outputs['Background'], either.inputs[1])
+    tree.links.new(backdrop.outputs['Background'], either.inputs[2])
+    out = tree.nodes.new('ShaderNodeOutputWorld')
+    tree.links.new(either.outputs['Shader'], out.inputs['Surface'])
+    return world
+
+
+def softboxes(centre, reach):
+    scene = bpy.context.scene
+    for obj in [obj for obj in scene.objects if obj.type == 'LIGHT']:
+        bpy.data.objects.remove(obj, do_unlink=True)
+    scale = max(reach, 1e-4) / SOFTBOX_REACH
+    for name, offset, energy, size, colour in SOFTBOXES:
+        light = bpy.data.lights.new(SOFTBOX_TAG + name, 'AREA')
+        light.energy, light.size, light.color = energy * scale ** 2, size * scale, colour
+        lamp = bpy.data.objects.new(SOFTBOX_TAG + name, light)
+        lamp.location = centre + Vector(offset) * scale
+        lamp.rotation_euler = (centre - lamp.location).to_track_quat('-Z', 'Y').to_euler()
+        scene.collection.objects.link(lamp)
 
 
 def floor(reach):
@@ -1205,6 +1277,7 @@ def portraits(camera, low, hidden, least, most, folder, name, shots=VIEWS):
     least, most = Vector(least), Vector(most)
     centre, reach = (least + most) / 2, (most - least).length / 2
     floor(reach)
+    softboxes(centre, reach)
     distance = reach / math.sin(math.atan(18.0 / VIEW_LENS)) * VIEW_FIT
     camera.data.clip_start, camera.data.clip_end = distance * 0.05, distance * 40
     made = []

@@ -264,6 +264,25 @@ def gpu_under_pressure(gpu_index: int | str | None, own_pids: set[int], min_free
     return False
 
 
+def gpu_environment(config: Config, log=None, cards=None) -> dict:
+    from .setup_models import local_gpus, pick_best_gpu
+    say = log or (lambda text: None)
+    env = os.environ.copy()
+    chosen = str(config.gpu or '').strip()
+    if chosen and chosen.lower() != 'auto':
+        env['CUDA_VISIBLE_DEVICES'] = chosen
+        env.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
+        say(f'using GPU {chosen}')
+    elif 'CUDA_VISIBLE_DEVICES' not in env:
+        cards = (local_gpus() or []) if cards is None else cards
+        best = pick_best_gpu(cards)
+        if len(cards) > 1 and best and 'index' in best:
+            env['CUDA_VISIBLE_DEVICES'] = str(best['index'])
+            env.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
+            say(f"using GPU {best['index']} ({best['name']}, {best['free_gb']} GB free)")
+    return env
+
+
 class ManagedComfy:
     def __init__(self, config: Config, work: Path, log=None):
         if not config.comfyui_dir or not (config.comfyui_dir / 'main.py').is_file():
@@ -284,20 +303,7 @@ class ManagedComfy:
         return ''
 
     def environment(self) -> dict:
-        from .setup_models import local_gpus, pick_best_gpu
-        env = os.environ.copy()
-        chosen = str(self.config.gpu or '').strip()
-        if chosen and chosen.lower() != 'auto':
-            env['CUDA_VISIBLE_DEVICES'] = chosen
-            env.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
-            self.log(f'using GPU {chosen}')
-        elif 'CUDA_VISIBLE_DEVICES' not in env:
-            cards = local_gpus() or []
-            best = pick_best_gpu(cards)
-            if len(cards) > 1 and best and 'index' in best:
-                env['CUDA_VISIBLE_DEVICES'] = str(best['index'])
-                env.setdefault('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
-                self.log(f"using GPU {best['index']} ({best['name']}, {best['free_gb']} GB free)")
+        env = gpu_environment(self.config, self.log)
         self.gpu = first_device(env.get('CUDA_VISIBLE_DEVICES'))
         return env
 

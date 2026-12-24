@@ -34,7 +34,7 @@ def say(text):
 
 def opened(path):
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    obj = finish.bring_in(path, 0.0)
+    obj = finish.bring_in(path, 0.0, apart=True)
     least, most, _ = finish.bounds(obj.data)
     return obj, finish.native_maps(obj), np.asarray(least, dtype=np.float64), np.asarray(most, dtype=np.float64)
 
@@ -323,7 +323,8 @@ def project(spec):
             image = written(filled, name, finish.TAILS['normal'], 'Non-Color', 'PNG', folder)
             repointed(obj, maps['normal'], image)
             files['normal'] = name + finish.TAILS['normal']
-    finish.activate(obj)
+    extras, least, most = finish.with_parts(least, most)
+    finish.activate(obj, extras)
     bpy.ops.export_scene.gltf(filepath=os.path.join(folder, f'{name}.glb'), export_format='GLB', use_selection=True, export_yup=True, export_normals=True, export_tangents=True, export_texcoords=True, export_materials='EXPORT', export_image_format='AUTO', export_jpeg_quality=COLOUR_QUALITY)
     views = []
     mode = spec.get('views_mode') or 'none'

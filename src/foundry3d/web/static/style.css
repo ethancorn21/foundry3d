@@ -883,6 +883,17 @@ button { cursor: pointer; }
 
 .brush-tools .ghost { height: 36px; }
 
+.brush-kind {
+  display: inline-grid;
+  flex: none;
+  height: 36px;
+  margin: 0;
+  padding: 3px;
+  gap: 2px;
+}
+
+.brush-kind button { height: 28px; padding: 0 12px; font-size: 13px; }
+
 #brush-cancel { margin-left: auto; }
 
 .busy .brush-tools { pointer-events: none; opacity: 0.55; }
@@ -1037,6 +1048,8 @@ button { cursor: pointer; }
   .brush-tools { gap: 6px; }
 
   .brush-tools .ghost { padding: 0 11px; }
+
+  .brush-kind button { padding: 0 9px; }
 
   .modal { padding: 14px; }
 

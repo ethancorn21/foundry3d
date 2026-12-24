@@ -12,7 +12,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from .comfy import ComfySession, saved_files
+from .comfy import ComfySession, gpu_environment, saved_files
 from .config import Config
 from .errors import ComfyError, ConfigError, FinishError, FoundryError
 from .finish_mesh import THUMB_VIEW, VIEW_NAMES, contact_sheet, open_edges_of, views_mode
@@ -125,7 +125,7 @@ def run_blender(config: Config, mode: str, spec: dict, scratch: Path, log) -> li
     spec_path = Path(scratch) / f'{mode}_spec.json'
     spec_path.write_text(json.dumps(spec))
     command = [str(config.blender), '-b', '--factory-startup', '--python-exit-code', '1', '--python', str(REFINE_SCRIPT), '--', '--mode', mode, '--spec', str(spec_path)]
-    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+    proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', env=gpu_environment(config))
     lines, said = [], []
     for line in proc.stdout:
         lines.append(line.rstrip())

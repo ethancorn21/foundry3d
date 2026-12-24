@@ -10,6 +10,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
+from .comfy import gpu_environment
 from .config import Config
 from .errors import ConfigError, FinishError, QualityError
 from .inspect_glb import inspect_glb, link_occlusion
@@ -204,7 +205,7 @@ def finish_mesh(config: Config, raw: Path, name: str, out: Path, settings: Finis
         spec_path = Path(scratch) / 'spec.json'
         spec_path.write_text(json.dumps(scene_spec(settings, Path(raw).resolve(), name, out.resolve(), source, views_dir.resolve() if views_dir else None)))
         command = [str(config.blender), '-b', '--factory-startup', '--python-exit-code', '1', '--python', str(SCENE_SCRIPT), '--', '--spec', str(spec_path)]
-        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace')
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors='replace', env=gpu_environment(config))
         lines, said = [], []
         for line in proc.stdout:
             lines.append(line.rstrip())

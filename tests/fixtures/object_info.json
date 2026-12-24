@@ -542,6 +542,19 @@
    "LATENT"
   ]
  },
+ "Trellis2Conditioning": {
+  "input": {
+   "optional": {},
+   "required": {
+    "clip_vision_model": "CLIP_VISION",
+    "image": "IMAGE"
+   }
+  },
+  "output": [
+   "CONDITIONING",
+   "CONDITIONING"
+  ]
+ },
  "Trellis2ShapeStage": {
   "input": {
    "optional": {},

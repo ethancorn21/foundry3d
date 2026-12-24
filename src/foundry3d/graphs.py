@@ -33,8 +33,8 @@ CHECKPOINTS = (
     Checkpoint('image_vae', 'Qwen-Image 2.1 VAE', 'Comfy-Org/Qwen-Image-2.1', 'vae', 'qwen_image_2.1_vae_bf16.safetensors', 675509688, 'Qwen Research License'),
     Checkpoint('cutout', 'BiRefNet background removal', 'Comfy-Org/BiRefNet', 'background_removal', 'birefnet.safetensors', 444473596, 'MIT'),
     Checkpoint('lens', 'MoGe-2 ViT-L geometry and field of view', 'Comfy-Org/MoGe', 'geometry_estimation', 'moge_2_vitl_normal_fp16.safetensors', 661859924, 'MIT'),
-    Checkpoint('eye', 'DINOv3 ViT-L with NAF upsampler', 'Comfy-Org/Pixal3D', 'clip_vision', 'dino_v3_L_naf_fp32.safetensors', 1215214176, 'DINOv3 License + Apache-2.0'),
-    Checkpoint('denoiser', 'Pixal3D structure, shape and texture denoiser', 'Comfy-Org/Pixal3D', 'diffusion_models', 'pixal3d_int8_convrot.safetensors', 5584555824, 'MIT'),
+    Checkpoint('eye', 'DINOv3 ViT-L vision encoder', 'Comfy-Org/TRELLIS.2', 'clip_vision', 'dino_v3_vit_l.safetensors', 1212559776, 'DINOv3 License'),
+    Checkpoint('denoiser', 'TRELLIS.2 BF16 structure, shape and texture denoiser', 'Comfy-Org/TRELLIS.2', 'diffusion_models', 'trellis_2_bf16.safetensors', 10338297616, 'MIT'),
     Checkpoint('shape', 'TRELLIS.2 shape VAE', 'Comfy-Org/TRELLIS.2', 'vae', 'trellis_2_shape_vae_bf16.safetensors', 1095844024, 'MIT'),
     Checkpoint('colour', 'TRELLIS.2 texture VAE', 'Comfy-Org/TRELLIS.2', 'vae', 'trellis_2_texture_vae_bf16.safetensors', 948461364, 'MIT'),
 )
@@ -45,7 +45,7 @@ STAGES = (
     ('cutout', 'Cutout', 'BiRefNet'),
     ('camera', 'Camera', 'MoGe-2'),
     ('vision', 'Vision features', 'DINOv3'),
-    ('shape', 'Shape', 'Pixal3D 1536³–2048³ O-Voxel'),
+    ('shape', 'Shape', 'TRELLIS.2 1536³ O-Voxel'),
     ('decode', 'Surface', 'TRELLIS.2 shape VAE'),
     ('texture', 'PBR texture', 'TRELLIS.2 texture VAE'),
     ('finish', 'Game-ready finish', 'Blender'),
@@ -53,7 +53,7 @@ STAGES = (
 STAGE_KEYS = tuple(key for key, _, _ in STAGES)
 NODE_STAGES = {
     'mask': 'cutout', 'subject': 'cutout',
-    'depth': 'camera', 'fov': 'camera',
+    'depth': 'camera',
     'seen': 'vision',
     'layout': 'shape', 'layout_voxels': 'shape', 'shape_stage': 'shape', 'shape': 'shape', 'upsample_stage': 'shape', 'detail': 'shape',
     'surface': 'decode', 'solid': 'decode', 'dense': 'decode', 'smooth': 'decode', 'charts': 'decode',
@@ -67,10 +67,7 @@ SPANNED_STAGES = frozenset(NODE_STAGES[node] for node in NODE_SPANS)
 PREVIEW_TAPS = {'save_points': 'points', 'save_voxels': 'voxels', 'save_clay': 'clay', 'save_painted': 'painted'}
 PREVIEW_CLASSES = ('MoGePointMapToMesh', 'Foundry3DSaveVoxels', 'PaintMesh')
 POINT_STRIDE = 6
-CAGE_SMOOTHING = 12
-FINE_VOXELS = 2048
-FAST_CAGE = (768, 0.0, CAGE_SMOOTHING)
-FINE_CAGE = (1280, 0.7, 3)
+CAGES = ((1024, (768, 0.7, 3)), (1536, (1024, 0.7, 3)), (None, (1280, 0.7, 3)))
 CLAY_FACES = 15000
 PAINTED_FACES = 60000
 
@@ -81,22 +78,22 @@ class ShapeSettings:
     voxels: int = 1536
     cage: int | None = None
     faces: int = 700000
-    atlas: int = 4096
+    atlas: int = 2048
     relief: int = 2048
     project_back: float | None = None
     smooth_iters: int | None = None
 
     def __post_init__(self):
-        tuned = FINE_CAGE if self.voxels >= FINE_VOXELS else FAST_CAGE
-        for name, value in zip(('cage', 'project_back', 'smooth_iters'), tuned):
+        for name, value in zip(('cage', 'project_back', 'smooth_iters'), tuned_cage(self.voxels)):
             if getattr(self, name) is None:
                 object.__setattr__(self, name, value)
 
     def key(self) -> list:
-        legacy = [self.seed, self.voxels, self.cage, self.faces, self.atlas, self.relief]
-        if (self.project_back, self.smooth_iters) == FAST_CAGE[1:]:
-            return legacy
-        return legacy + [self.project_back, self.smooth_iters]
+        return [self.seed, self.voxels, self.cage, self.faces, self.atlas, self.relief, self.project_back, self.smooth_iters]
+
+
+def tuned_cage(voxels: int) -> tuple:
+    return next(cage for most, cage in CAGES if most is None or voxels <= most)
 
 
 def aspect_size(aspect: str) -> tuple[int, int]:
@@ -141,6 +138,38 @@ def detail_sharpen_graph(picture: str, prompt: str, negative: str, seed: int, re
     }
 
 
+REMOVE_TEMPLATE = 'Edit Image 1: completely remove the {part} from the object, filling the area seamlessly with the same continuous surrounding surface, material, grain, seams and edges. Keep the exact same object shape, angle, lighting, colours and plain studio background identical to Image 1.'
+
+
+def _edit_graph(picture: str, prompt: str, negative: str, seed: int, resolution: int, latent: list, save: str, prefix: str, extra: dict) -> dict:
+    return {
+        'model': {'class_type': 'UNETLoader', 'inputs': {'unet_name': MODELS['image'], 'weight_dtype': 'default'}},
+        'cached': {'class_type': 'QwenImage21Cache', 'inputs': {'model': ['model', 0], 'device': 'auto', 'dtype': 'default'}},
+        'reader': {'class_type': 'CLIPLoader', 'inputs': {'clip_name': MODELS['image_text'], 'type': 'qwen_image', 'device': 'default'}},
+        'vae': {'class_type': 'VAELoader', 'inputs': {'vae_name': MODELS['image_vae']}},
+        'source': {'class_type': 'LoadImage', 'inputs': {'image': picture}},
+        'words': {'class_type': 'TextEncodeQwenImage21', 'inputs': {'clip': ['reader', 0], 'vae': ['vae', 0], 'prompt': prompt, 'negative_prompt': negative, 'resolution': resolution, 'images.image_1': ['source', 0]}},
+        **extra,
+        'noise': {'class_type': 'RandomNoise', 'inputs': {'noise_seed': seed}},
+        'guider': {'class_type': 'CFGGuider', 'inputs': {'model': ['cached', 0], 'positive': ['words', 0], 'negative': ['words', 1], 'cfg': 1.0}},
+        'stepper': {'class_type': 'KSamplerSelect', 'inputs': {'sampler_name': 'euler'}},
+        'schedule': {'class_type': 'ManualSigmas', 'inputs': {'sigmas': TURBO_SIGMAS}},
+        'sample': {'class_type': 'SamplerCustomAdvanced', 'inputs': {'noise': ['noise', 0], 'guider': ['guider', 0], 'sampler': ['stepper', 0], 'sigmas': ['schedule', 0], 'latent_image': latent}},
+        'decoded': {'class_type': 'VAEDecode', 'inputs': {'samples': ['sample', 0], 'vae': ['vae', 0]}},
+        save: {'class_type': 'SaveImage', 'inputs': {'images': ['decoded', 0], 'filename_prefix': prefix}},
+    }
+
+
+def isolate_part_graph(picture: str, prompt: str, negative: str, seed: int, prefix: str) -> dict:
+    canvas = {'canvas': {'class_type': 'EmptyLatentImage', 'inputs': {'width': SUBJECT_SIDE, 'height': SUBJECT_SIDE, 'batch_size': 1}}}
+    return _edit_graph(picture, prompt, negative, seed, SUBJECT_SIDE, ['canvas', 0], 'save_part', prefix, canvas)
+
+
+def remove_part_graph(picture: str, part_description: str, negative: str, seed: int, prefix: str, resolution: int = SUBJECT_SIDE) -> dict:
+    prompt = REMOVE_TEMPLATE.format(part=part_description.strip().rstrip('.') or 'detail')
+    return _edit_graph(picture, prompt, negative, seed, resolution, ['words', 2], 'save_base', prefix, {})
+
+
 def normal_map_graph(picture: str, prefix: str) -> dict:
     return {
         'lens': {'class_type': 'LoadMoGeModel', 'inputs': {'model_name': MODELS['lens']}},
@@ -183,10 +212,9 @@ def image_to_3d_graph(picture: str, tinted: str, prefix: str, settings: ShapeSet
         'picture': {'class_type': 'LoadImage', 'inputs': {'image': picture}},
         'mask': {'class_type': 'RemoveBackground', 'inputs': {'bg_removal_model': ['cutout', 0], 'image': ['picture', 0]}},
         'tinted': {'class_type': 'LoadImage', 'inputs': {'image': tinted}},
-        'subject': {'class_type': 'ImageCropToMask', 'inputs': {'images': ['tinted', 0], 'masks': ['mask', 0], 'width': SUBJECT_SIDE, 'height': SUBJECT_SIDE, 'pad_factor': 1.1, 'grow_mask': 0, 'background': '#000000'}},
+        'subject': {'class_type': 'ImageCropToMask', 'inputs': {'images': ['tinted', 0], 'masks': ['mask', 0], 'width': SUBJECT_SIDE, 'height': SUBJECT_SIDE, 'pad_factor': 1.0, 'grow_mask': 0, 'background': '#000000'}},
         'depth': {'class_type': 'MoGeInference', 'inputs': {'moge_model': ['lens', 0], 'image': ['subject', 0], 'resolution_level': 9, 'fov_x_degrees': 0.0, 'batch_size': 4, 'force_projection': True, 'apply_mask': True, 'refine_steps': 3}},
-        'fov': {'class_type': 'MoGeGeometryToFOV', 'inputs': {'moge_geometry': ['depth', 0], 'axis': 'horizontal', 'unit': 'degrees'}},
-        'seen': {'class_type': 'Pixal3DConditioning', 'inputs': {'clip_vision_model': ['eye', 0], 'image': ['subject', 0], 'camera_angle_x': ['fov', 0]}},
+        'seen': {'class_type': 'Trellis2Conditioning', 'inputs': {'clip_vision_model': ['eye', 0], 'image': ['subject', 0]}},
         'blank': {'class_type': 'EmptyTrellis2LatentStructure', 'inputs': {'batch_size': 1}},
     }
     coarse = _guided(flow, 'coarse_model', 0.667, 0.7)

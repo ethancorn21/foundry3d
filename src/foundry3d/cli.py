@@ -80,11 +80,12 @@ def build_parser() -> argparse.ArgumentParser:
     generate.add_argument('--size', type=float, default=1.0, help='longest dimension of the object in metres (default 1.0)')
     generate.add_argument('--protect', default='thin', choices=PROTECTIONS, help='what decimation spares: thin features, the top (heads), or nothing (default thin)')
     generate.add_argument('--protect-strength', type=float, default=0.5)
-    generate.add_argument('--voxels', type=int, default=1536, choices=(512, 1024, 1536, 2048), help='O-Voxel resolution of the shape stage (default 1536; 2048 also uses the finer 1280 cage that keeps thin detail)')
+    generate.add_argument('--voxels', type=int, default=1536, choices=(512, 1024, 1536, 2048), help='O-Voxel resolution of the shape stage (default 1536 with a 1024 cage; 1024 drafts with a 768 cage; 2048 uses a 1280 cage and needs more than 24 GB of VRAM headroom for some subjects)')
     generate.add_argument('--no-views', action='store_true', help='skip the 7-angle contact sheet')
     generate.add_argument('--views', default='all', choices=VIEW_MODES, help='all: 7 angles and a contact sheet (default); thumb: one small quarter view; none: no renders')
     generate.add_argument('--force', action='store_true', help='ignore cached pictures, meshes and assets')
     generate.add_argument('--strict', action='store_true', help='fail (exit 2) unless the mesh is closed, grounded and within budget; by default a mesh that could not be fully closed is still finished and marked WARN')
+    generate.add_argument('--part', help='build this named detail on its own at full resolution and attach it flush, for example "antique brass lock clasp"')
     generate.add_argument('--json', action='store_true', help='print one JSON document on stdout and nothing else')
 
     refine = commands.add_parser('refine', parents=[shared], help='sharpen the most detailed regions of an asset with close-up Qwen-Image passes and MoGe-2 normals')
@@ -190,7 +191,7 @@ def command_generate(args, config) -> int:
             plinth=args.plinth, plinth_height=args.plinth_height, plinth_color=args.plinth_color, texture_res=args.texture_res, seed=args.seed,
             negative_prompt=args.negative, aspect=args.aspect, guidance=args.guidance, raw_prompt=args.raw_prompt, roughness_scale=args.roughness_scale,
             metallic_scale=args.metallic_scale, ao_strength=args.ao_strength, base=args.base, level=not args.no_level, align=args.align, yaw=args.yaw,
-            size=args.size, protect=args.protect, protect_strength=args.protect_strength, voxels=args.voxels, views=False if args.no_views else LEGACY_VIEWS.get(args.views, args.views), force=args.force, strict=args.strict,
+            size=args.size, protect=args.protect, protect_strength=args.protect_strength, voxels=args.voxels, views=False if args.no_views else LEGACY_VIEWS.get(args.views, args.views), force=args.force, strict=args.strict, part=args.part,
         )
     finally:
         foundry.close()

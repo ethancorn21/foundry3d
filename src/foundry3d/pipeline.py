@@ -54,6 +54,7 @@ class GenerateOptions:
     views: bool | str = True
     force: bool = False
     strict: bool = False
+    part: str | None = None
 
     def finish_settings(self) -> FinishSettings:
         return FinishSettings(tris=self.tris, material=self.material, roughness_scale=self.roughness_scale, metallic_scale=self.metallic_scale, ao_strength=self.ao_strength, plinth=self.plinth, plinth_height=self.plinth_height, plinth_color=self.plinth_color, base=self.base, level=self.level, align=self.align, yaw=self.yaw, size=self.size, protect=self.protect, protect_strength=self.protect_strength, texture=self.texture_res, views=self.views, strict=self.strict).validated()
@@ -65,6 +66,8 @@ class GenerateOptions:
         body = {k: v for k, v in asdict(self).items() if k not in ('out_dir', 'name', 'force', 'strict')}
         if not self.material_prompt:
             body.pop('material_prompt')
+        if not self.part:
+            body.pop('part')
         if self.image:
             body['image'] = hashlib.sha1(Path(self.image).read_bytes()).hexdigest()
         body['views'] = LEGACY_VIEWS.get(views_mode(self.views), views_mode(self.views))
@@ -318,7 +321,7 @@ class Foundry:
         options = options or GenerateOptions(prompt=prompt, image=str(image) if image else None, **settings)
         if bool(options.prompt) == bool(options.image):
             raise ValueError('give exactly one of a text prompt or an image path')
-        options = replace(options, material_prompt=(options.material_prompt or '').strip() or None)
+        options = replace(options, material_prompt=(options.material_prompt or '').strip() or None, part=(options.part or '').strip() or None)
         if options.image and options.material_prompt:
             raise ValueError('pick a material preset when starting from an image')
         options.finish_settings()
@@ -346,6 +349,9 @@ class Foundry:
 
     def generate(self, prompt: str | None = None, image=None, on_event=None, options: GenerateOptions | None = None, **settings) -> AssetResult:
         options = self.resolved(prompt, image, options, settings)
+        if options.part:
+            from .parts import generate_with_part
+            return generate_with_part(self, options, on_event)
         finish = options.finish_settings()
         shape = options.shape_settings()
         key = options.request_key()

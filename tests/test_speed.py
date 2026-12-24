@@ -1,5 +1,6 @@
 import json
 import stat
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -8,7 +9,7 @@ from PIL import Image
 from foundry3d.blender import manifold, texels
 from foundry3d.config import Config
 from foundry3d.finish_mesh import VIEW_NAMES, FinishSettings, finish_mesh, scene_spec, views_mode
-from foundry3d.graphs import CAGE_SMOOTHING, NODE_SPANS, NODE_STAGES, image_to_3d_graph
+from foundry3d.graphs import NODE_SPANS, NODE_STAGES, image_to_3d_graph
 from foundry3d.image_to_3d import RECIPE, shape_digest
 from foundry3d.pipeline import Foundry, GenerateOptions, StageTracker
 
@@ -168,10 +169,10 @@ def test_a_watertight_mesh_with_a_few_folds_is_accepted_at_once():
     assert manifold.WATERTIGHT_TRIES == 2
 
 
-def test_cage_smoothing_flattens_voxel_stair_steps():
-    graph = image_to_3d_graph('a.png', 'b.png', 'p')
-    assert graph['solid']['inputs']['smooth_iters'] == CAGE_SMOOTHING == 12
-    assert RECIPE >= 3
+def test_the_cage_projects_back_onto_the_sharp_surface():
+    solid = image_to_3d_graph('a.png', 'b.png', 'p')['solid']['inputs']
+    assert (solid['resolution'], solid['project_back'], solid['smooth_iters']) == (1024, 0.7, 3)
+    assert RECIPE >= 4
 
 
 def test_raw_mesh_cache_key_moves_with_the_recipe(tmp_path, monkeypatch):
@@ -250,3 +251,33 @@ def test_relief_flaws_tell_missed_rays_from_steep_hits():
     black, steep = texels.relief_flaws(pixels, 0.6)
     assert black.tolist() == [[True, False, False, False]] and steep.tolist() == [[False, False, True, False]]
     assert not texels.relief_flaws(pixels, 0.0)[1].any()
+
+
+def test_deep_black_texels_the_rays_hit_stay_painted():
+    covered = np.zeros((6, 6), dtype=bool)
+    covered[1:5, 1:5] = True
+    hit = covered.copy()
+    hit[1, 1] = False
+    seat = np.zeros(int(covered.sum()), dtype=bool)
+    colour = np.zeros((int(covered.sum()), 3), dtype=np.float32)
+    colour[:4] = (0.01, 0.012, 0.015)
+    painted = texels.painted_texels(covered, hit, seat)
+    assert painted[covered].sum() == covered.sum() - 1 and not painted[1, 1] and not painted[~covered].any()
+    assert texels.unpainted(hit[covered]).sum() == 1
+    assert texels.atlas_rates(covered, painted)['colourMissRate'] == round(1 / 16, 4)
+    sheet = np.zeros((6, 6, 3), dtype=np.float32)
+    sheet[covered] = colour
+    filled = texels.pulled(sheet, painted, (0.5, 0.5, 0.5))
+    assert filled[painted].max() <= 0.015
+
+
+def test_the_seat_counts_as_painted_even_where_the_rays_miss():
+    covered = np.ones((2, 2), dtype=bool)
+    hit = np.zeros((2, 2), dtype=bool)
+    assert texels.painted_texels(covered, hit, np.array([True, False, False, True])).tolist() == [[True, False], [False, True]]
+
+
+def test_the_finish_bake_trusts_ray_hits_instead_of_a_darkness_threshold():
+    source = (Path(texels.__file__).parent / 'finish_scene.py').read_text()
+    assert 'UNPAINTED' not in source and 'too dark' not in source
+    assert 'texels.painted_texels(covered, hit, seat)' in source and 'take = missed & again_hit\n' in source

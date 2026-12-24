@@ -621,6 +621,26 @@ def test_settings_pair_with_a_remote_studio_and_route_everything_there(gated, la
     assert switch(here.url, {'mode': 'local', 'gpu': 'auto'})[1]['gpu'] == 'auto' and 'gpu' not in home_config().read_text()
 
 
+def test_a_part_rebuild_is_relayed_to_the_linked_gpu_studio(gated, laptop):
+    from conftest import build_glb
+    from foundry3d.pipeline import AssetResult
+    from test_touchup import FRONT, data_url, png_of, stroke
+    folder = Path(gated.studio.config.output_dir) / 'oak-chest'
+    folder.mkdir(parents=True)
+    AssetResult(name='oak-chest', out_dir=folder, glb_path=build_glb(folder / 'oak-chest.glb', tangents=True), preview_sheet=None, qa_report={'passed': True}, textures={}, views={},
+                timings={}, reference_image=None, prompt='an oak chest', settings={}, request_key='x').write_manifest()
+    here = laptop()
+    assert switch(here.url, {'mode': 'remote', 'target': gated.url, 'code': gated.gate.code})[0] == 200
+    asked = {'camera': {**FRONT, 'aspect': 400 / 300}, 'mask': data_url(png_of(stroke())), 'prompt': 'brass lock'}
+    status, _, body = call(here.url + '/api/assets/oak-chest/part', asked, {'Origin': here.url})
+    assert status == 202, body
+    job = json.loads(body)
+    assert job['kind'] == 'part' and job['id'] in gated.studio.jobs and job['id'] not in here.studio.jobs
+    assert call(here.url + '/api/assets/oak-chest/part', {'camera': {}, 'mask': ''}, {'Origin': here.url})[0] == 400
+    assert call(here.url + f'/api/jobs/{job["id"]}/cancel', {}, {'Origin': here.url})[0] in (200, 409)
+    assert call(here.url + '/api/jobs/not-a-job/cancel', {}, {'Origin': here.url})[0] == 404
+
+
 def test_settings_link_an_ssh_host_through_a_managed_tunnel(laptop, tmp_path, monkeypatch):
     far_settings = Config(cache_dir=tmp_path / 'far-cache', output_dir=tmp_path / 'far', sources={})
     far_server, _ = make_server(far_settings, '127.0.0.1', 0, foundry_factory=Blocking)

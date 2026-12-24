@@ -129,6 +129,10 @@
       </button>
       </div>
       <div class="brush-tools" id="brush-tools" hidden>
+        <div class="segmented brush-kind" role="group" aria-label="What to change">
+          <button type="button" id="kind-surface" data-kind="touchup" aria-pressed="true" title="Repaint the surface">Surface</button>
+          <button type="button" id="kind-part" data-kind="part" aria-pressed="false" title="Rebuild this part in full detail">Part</button>
+        </div>
         <div class="sizes" role="group" aria-label="Brush size">
           <button type="button" class="size" data-size="s" aria-label="Small brush" title="Small brush" aria-pressed="false"><i></i></button>
           <button type="button" class="size" data-size="m" aria-label="Medium brush" title="Medium brush" aria-pressed="true"><i></i></button>

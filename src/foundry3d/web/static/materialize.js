@@ -189,6 +189,28 @@ export class Materializer {
     this.scanning = Boolean(on);
   }
 
+  scanOver(model) {
+    this.cancel();
+    if (!model) return;
+    const bounds = new THREE.Box3().setFromObject(model);
+    if (bounds.isEmpty()) return;
+    const size = bounds.getSize(new THREE.Vector3());
+    const centre = bounds.getCenter(new THREE.Vector3());
+    const tall = Math.max(size.y, 1e-6);
+    this.root = new THREE.Group();
+    this.root.position.set(centre.x, bounds.min.y, centre.z);
+    this.root.scale.setScalar(tall);
+    this.scanner = this.makeScanner();
+    this.scanner.spanX = (size.x / tall) * 0.56 + 0.04;
+    this.scanner.spanZ = (size.z / tall) * 0.56 + 0.04;
+    this.scanner.group.scale.set(this.scanner.spanX, 1, this.scanner.spanZ);
+    this.root.add(this.scanner.group);
+    this.viewer.scene.add(this.root);
+    this.scanning = true;
+    this.sweeping = false;
+    this.startScan(this.session);
+  }
+
   fitScanner() {
     if (!this.scanner || !this.layer || !this.root) return;
     const box = new THREE.Box3().setFromObject(this.layer);

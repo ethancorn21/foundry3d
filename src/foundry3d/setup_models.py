@@ -176,7 +176,7 @@ def node_checks(object_info: dict) -> list[dict]:
     for graph in (text_to_image_graph('', '', 0, 1024, 1024, 'x'), cutout_graph('x', 'x'), image_to_3d_graph('x', 'y', 'z')):
         problems += validate_graph(graph, object_info)
     if problems:
-        return [check('comfyui nodes', 'fail', '; '.join(problems[:8]) + (f' and {len(problems) - 8} more' if len(problems) > 8 else ''), 'Update ComfyUI: the Pixal3D, TRELLIS.2, MoGe and background-removal nodes are built in from v0.43.')]
+        return [check('comfyui nodes', 'fail', '; '.join(problems[:8]) + (f' and {len(problems) - 8} more' if len(problems) > 8 else ''), 'Update ComfyUI: the TRELLIS.2, MoGe and background-removal nodes are built in from v0.43.')]
     return [check('comfyui nodes', 'ok', f'all {len(required_nodes())} node classes accept the pipeline graphs')]
 
 
